@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import pairwise
-from math import cos, pi, sin
+from math import atan2, cos, hypot, pi, sin
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +39,8 @@ class Pose:
     blade: float
     glance: float
     swing: float
+    bow: float
+    reach: float
     blink: float
 
 
@@ -60,14 +62,26 @@ def _pose(t):
         t, 51.8, 54.4, 56.0, 59.2
     )
     glance = _phrase(t, 12.7, 14.8, 15.4, 17.6) + _phrase(t, 31.5, 34.3, 39.1, 43.0)
-    swing = 0.40 * sin(4 * w) + 0.15 * sin(7 * w + 0.4)
-    swing += _phrase(t, 26.0, 29.0, 34.5, 37.0) * 0.55 * sin(1.6 * (t - 27.0))
+    # Cross the laces in one direction, draw a loop, then pull the two loops apart.
+    bow = (
+        _phrase(t, 11.1, 12.5, 13.0, 15.2)
+        - 0.85 * _phrase(t, 14.3, 15.5, 16.0, 17.6)
+        + _phrase(t, 43.4, 44.9, 45.5, 47.2)
+        - 0.95 * _phrase(t, 46.4, 47.5, 47.9, 49.3)
+    )
+    # A free hand rises toward the rink while the other steadies the boot.
+    reach = _phrase(t, 31.6, 33.8, 36.4, 38.6)
+    reach *= 0.78 + 0.22 * cos(2.9 * (t - 34))
+    swing = 0.43 * sin(5 * w - 0.4) + 0.15 * sin(9 * w)
+    swing += _phrase(t, 23.0, 26.2, 34.3, 38.4) * 0.68 * sin(1.75 * (t - 26.0))
     blink = 0.0
     for beat in (3.9, 10.6, 14.55, 20.8, 26.95, 33.1, 38.6, 45.3, 52.1, 57.2):
         if beat < t < beat + 0.25:
             blink = _phrase(t, beat, beat + 0.083, beat + 0.122, beat + 0.25)
             break
-    return Pose(sin(7 * w - 0.25), thread, pull, blade, glance, swing, blink)
+    return Pose(
+        sin(7 * w - 0.25), thread, pull, blade, glance, swing, bow, reach, blink
+    )
 
 
 def _rotate(x, y, cx, cy, angle):
@@ -76,35 +90,21 @@ def _rotate(x, y, cx, cy, angle):
     return (x - cx) * co - (y - cy) * si, (x - cx) * si + (y - cy) * co
 
 
-def _arm(x, y, ax, ay, bx, by, width):
-    sx, sy = bx - ax, by - ay
-    frac = ((x - ax) * sx + (y - ay) * sy) / (sx * sx + sy * sy)
-    pin = np.clip(frac, 0.0, 1.0)
-    distance = ((x - ax - sx * pin) ** 2 + (y - ay - sy * pin) ** 2) / (width * width)
-    return np.exp(-0.72 * distance) * _smooth(frac)
-
-
 def _displacement(x, y, p):
     head = 1.0 - _smooth((y - 136.0) / 34.0)
     torso = np.exp(-(((x - 100.0) / 51.0) ** 2) - ((y - 161.0) / 34.0) ** 2)
     # Keep the seat and belly planted while the head turns and the two flippers
     # work against opposite ends of the lace.
-    ha = -0.245 * p.glance + 0.048 * p.thread + 0.023 * p.pull + 0.045 * p.blade
+    ha = -0.30 * p.glance + 0.102 * p.thread - 0.080 * p.pull + 0.115 * p.blade
     hx, hy = _rotate(x, y, 108.0, 153.0, ha)
-    dx = head * (hx + 1.7 * p.thread - 2.2 * p.glance)
-    dy = head * (hy - 3.8 * p.glance + 1.25 * p.thread - 0.55 * p.breath)
-    dx += torso * (0.6 * p.thread - 1.0 * p.pull + 0.4 * p.breath)
-    dy += torso * (0.8 * p.thread - 0.5 * p.breath - 0.7 * p.pull)
-    near = _arm(x, y, 79, 159, 126, 186, 11.5)
-    far = _arm(x, y, 138, 155, 143, 186, 10.0)
-    dx += near * (-7.3 * p.pull + 2.5 * p.thread + 2.3 * p.blade)
-    dy += near * (-10.9 * p.pull + 2.4 * p.thread - 7.0 * p.blade)
-    dx += far * (6.0 * p.pull - 2.0 * p.thread + 1.1 * p.blade)
-    dy += far * (-6.5 * p.pull - 1.3 * p.thread - 6.7 * p.blade)
+    dx = head * (hx + 3.6 * p.thread - 4.3 * p.pull - 2.6 * p.glance + 1.1 * p.bow)
+    dy = head * (hy - 4.7 * p.glance + 3.8 * p.thread - p.breath - 2.3 * p.pull)
+    dx += torso * (2.4 * p.thread - 2.8 * p.pull + 0.7 * p.breath)
+    dy += torso * (2.2 * p.thread - 0.8 * p.breath - 1.4 * p.pull)
     boot = _smooth((x - 106.0) / 17.0) * _smooth((y - 179.0) / 17.0)
-    bx, by = _rotate(x, y, 120.0, 212.0, -0.22 * p.blade + 0.015 * p.pull)
-    dx += boot * (bx + 1.0 * p.blade)
-    dy += boot * (by - 5.0 * p.blade - 0.6 * p.pull)
+    bx, by = _rotate(x, y, 120.0, 212.0, -0.38 * p.blade - 0.05 * p.pull)
+    dx += boot * (bx + 2.7 * p.blade)
+    dy += boot * (by - 8.0 * p.blade - 2.1 * p.pull)
     fringe = np.exp(-(((x - 39.0) / 21.0) ** 2) - ((y - 168.0) / 31.0) ** 2)
     return dx + fringe * (0.6 * p.breath + 1.2 * p.glance), dy - fringe * 1.7 * p.glance
 
@@ -116,6 +116,50 @@ def _curve(a, b, c, d, samples=16):
     )
 
 
+class Flipper:
+    """Carry one painted flipper from its shoulder to the moving end of the lace."""
+
+    def __init__(self, name, bounds, shoulder, fingertip):
+        self.texture = Image.open(ASSETS / name).convert("RGBa")
+        self.bounds = bounds
+        self.shoulder, self.tip = np.array(shoulder), np.array(fingertip)
+
+    def draw(self, frame, p, goal):
+        sx, sy = self.shoulder
+        dx, dy = _displacement(sx, sy, p)
+        start = self.shoulder + (dx, dy)
+        axis, final = self.tip - self.shoulder, goal - start
+        rest, now = atan2(axis[1], axis[0]), atan2(final[1], final[0])
+        length = hypot(*final) / hypot(*axis)
+        # Align the real feathers along the upper arm. Foreshortening changes
+        # the length only, preserving the original flipper width even in profile.
+        sr, cr, sn, cn = sin(rest), cos(rest), sin(now), cos(now)
+        inverse = (
+            np.array(
+                (
+                    (cr * cn / length + sr * sn, cr * sn / length - sr * cn),
+                    (sr * cn / length - cr * sn, sr * sn / length + cr * cn),
+                )
+            )
+            * 2
+        )
+        # A fixed patch encloses the full reach, including the lifted far hand.
+        output = np.array((49, 130))
+        offset = self.shoulder * 2 + inverse @ (output - start) - self.bounds
+        affine = (
+            inverse[0, 0],
+            inverse[0, 1],
+            offset[0],
+            inverse[1, 0],
+            inverse[1, 1],
+            offset[1],
+        )
+        part = self.texture.transform(
+            (139, 83), Image.Transform.AFFINE, affine, Image.Resampling.BICUBIC
+        ).convert("RGBA")
+        frame.paste(part, (ORIGIN[0] + 49, ORIGIN[1] + 130), part)
+
+
 class Layer:
     """Apply prepare once to the clean world, then draw after the skaters."""
 
@@ -123,6 +167,8 @@ class Layer:
         self.sprite = Image.open(ASSETS / "lacer.webp").convert("RGBA")
         self.lower_skate = Image.open(ASSETS / "dangling-skate.webp").convert("RGBa")
         self.lids = Image.open(ASSETS / "eye-lids.webp").convert("RGBA")
+        self.near = Flipper("near-wing.webp", (112, 279), (69.0, 150.0), (128.0, 188.0))
+        self.far = Flipper("far-wing.webp", (258, 288), (143.0, 151.0), (146.0, 188.0))
         self.base_eye = self.sprite.crop(EYE_BOX)
         self._build_gaze()
         self.texture = self.sprite.convert("RGBa")
@@ -344,30 +390,36 @@ class Layer:
         ).reshape(-1, 8)
         return list(zip(self.boxes, quad.tolist()))
 
-    def _laces(self, frame, p):
+    def _laces(self, frame, p, left, right):
         rest = np.array(
-            [(134, 198), (140, 196), (128, 186), (143, 185), (142, 224), (160, 223)],
+            [(134, 198), (140, 196), (142, 224), (160, 223)],
             dtype=float,
         )
         mx, my = _displacement(rest[:, 0], rest[:, 1], p)
-        a, b, h1, h2, g1, g2 = rest + np.stack((mx, my), axis=1)
+        a, b, g1, g2 = rest + np.stack((mx, my), axis=1)
+        h1 = left + (0.5, -1)
+        # Release the far end onto the boot while that flipper greets the rink.
+        h2 = right * (1 - p.reach) + (b + (3.1, -5.8)) * p.reach
         slack = 1 - p.pull
         lines = [
-            _curve(a, a + (-1.8, -5), h1 + (0.4, -7.0 * slack - 0.9), h1),
-            _curve(b, b + (3, -5), h2 + (4 * slack, -6.8 * slack - 0.6), h2),
+            _curve(a, a + (-3.3, -8.5), h1 + (-2.2, -9.0 * slack - 0.9), h1),
+            _curve(b, b + (3.8, -7), h2 + (5.4 * slack, -8.8 * slack - 0.6), h2),
         ]
         # Two shorter loose ends follow the pulling flippers under gravity.
         lines.extend(
             (
                 _curve(
-                    h1, h1 + (-2, -1.8), h1 + (-4, 2.0 + p.pull * 2.0), h1 + (-3.4, 5.1)
+                    h1,
+                    h1 + (-2, -1.8),
+                    h1 + (-6.8, 3.5 + p.pull * 2.0),
+                    h1 + (-4.0, 7.1),
                 ),
-                _curve(h2, h2 + (1.5, -1.2), h2 + (4.0, 1.5), h2 + (4.8, 4.6)),
+                _curve(h2, h2 + (1.5, -1.2), h2 + (6.8, 3.4), h2 + (6.0, 6.6)),
             )
         )
-        origin = np.array([98, 153])
+        origin = np.array([94, 146])
         ss = 3
-        canvas = Image.new("RGBA", (86 * ss, 83 * ss))
+        canvas = Image.new("RGBA", (94 * ss, 90 * ss))
         dr = ImageDraw.Draw(canvas)
         for pts in lines:
             q = np.round((pts - origin) * ss).astype(int)
@@ -388,14 +440,14 @@ class Layer:
                 fill=(255, 249, 214, strength),
                 width=3,
             )
-        small = canvas.resize((86, 83), Image.Resampling.LANCZOS)
-        frame.paste(small, (ORIGIN[0] + 98, ORIGIN[1] + 153), small)
+        small = canvas.resize((94, 90), Image.Resampling.LANCZOS)
+        frame.paste(small, (ORIGIN[0] + 94, ORIGIN[1] + 146), small)
 
     def _dangling_skate(self, frame, p):
         # Its ankle was behind the other blade in the painting. Drawing the
         # reconstructed lower boot first lets the raised skate reveal it.
-        ca, sa = cos(-0.15 * p.swing), sin(-0.15 * p.swing)
-        x, y = 25, 14
+        ca, sa = cos(-0.29 * p.swing), sin(-0.29 * p.swing)
+        x, y = 18, 17  # The upper joint behind the seated belly.
         matrix = (
             2 * ca,
             2 * sa,
@@ -405,9 +457,9 @@ class Layer:
             2 * (y + sa * x - ca * y),
         )
         patch = self.lower_skate.transform(
-            (72, 76), Image.Transform.AFFINE, matrix, Image.Resampling.BILINEAR
+            (99, 98), Image.Transform.AFFINE, matrix, Image.Resampling.BICUBIC
         ).convert("RGBA")
-        frame.paste(patch, (ORIGIN[0] + 120, ORIGIN[1] + 206), patch)
+        frame.paste(patch, (ORIGIN[0] + 106, ORIGIN[1] + 191), patch)
 
     def draw(self, frame, t):
         if self.bank is not None:
@@ -419,4 +471,22 @@ class Layer:
             SIZE, Image.Transform.MESH, self._mesh(p), Image.Resampling.BILINEAR
         ).convert("RGBA")
         frame.paste(actor, ORIGIN, actor)
-        self._laces(frame, p)
+        left = self.near.tip + (
+            -14.8 * p.pull + 8.3 * p.bow + 5.2 * p.thread - 3.8 * p.blade,
+            -21.5 * p.pull - 7.8 * p.bow + 3.4 * p.thread - 12.3 * p.blade,
+        )
+        right = self.far.tip + (
+            17.6 * p.pull
+            - 6.4 * p.bow
+            - 2.9 * p.thread
+            - 2.7 * p.blade
+            + 27.3 * p.reach,
+            -10.7 * p.pull
+            - 4.2 * p.bow
+            - 4.0 * p.thread
+            - 10.0 * p.blade
+            - 20.5 * p.reach,
+        )
+        self._laces(frame, p, left, right)
+        self.far.draw(frame, p, right)
+        self.near.draw(frame, p, left)

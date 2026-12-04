@@ -1,6 +1,7 @@
 """Check the actual loop boundary, exported timing, dimensions and uniqueness."""
 
 import argparse
+from fractions import Fraction
 import json
 from pathlib import Path
 import subprocess
@@ -8,21 +9,23 @@ import subprocess
 import numpy as np
 from PIL import Image
 
-from world import DURATION, SIZE
+from timing import DURATION, FPS, GIF_FPS, scene_time
+from world import SIZE
 
 
 def check_seam():
     from scene import Scene
 
     film = Scene()
-    times = (-2 / 60, -1 / 60, 0, 1 / 60, 2 / 60)
-    frames = [np.asarray(film.render(t), dtype=np.int16) for t in times]
-    assert np.array_equal(frames[2], np.asarray(film.render(DURATION)))
+    times = [scene_time(n / FPS) for n in (-2, -1, 0, 1, 2)]
+    frames = [np.asarray(film.render(time), dtype=np.int16) for time in times]
+    assert np.array_equal(frames[2], np.asarray(film.render(scene_time(DURATION))))
     regions = {
         "hill": (0, 35, 670, 505),
         "cocoa": (683, 222, 1158, 490),
         "ice": (205, 526, 1130, 896),
         "bench": (83, 710, 305, 1055),
+        "waiter": (577, 892, 799, 1107),
         "bakery": (75, 967, 1120, 1324),
     }
     for label, (x, y, X, Y) in regions.items():
@@ -47,9 +50,10 @@ def video_info(path):
 def verify_video(path, scan=False):
     stream = video_info(path)
     assert (stream["width"], stream["height"]) == SIZE
-    assert int(stream["nb_frames"]) == DURATION * 60
+    count = DURATION * FPS
+    assert int(stream["nb_frames"]) == count
     assert (
-        stream["avg_frame_rate"] == "60/1"
+        Fraction(stream["avg_frame_rate"]) == FPS
         and abs(float(stream["duration"]) - DURATION) < 0.0001
     )
     if scan:
@@ -82,14 +86,26 @@ def verify_video(path, scan=False):
             ],
             text=True,
         )
-        hashes = [
-            line.split(",")[-1].strip()
+        time_base = Fraction(
+            next(
+                line.split(": ")[1]
+                for line in result.splitlines()
+                if line.startswith("#tb ")
+            )
+        )
+        rows = [
+            [cell.strip() for cell in line.split(",")]
             for line in result.splitlines()
             if not line.startswith("#")
         ]
-        assert len(hashes) == DURATION * 60 and len(set(hashes)) == len(hashes)
+        assert len(rows) == count and len({row[-1] for row in rows}) == count
+        assert all(
+            (int(row[2]) * time_base, int(row[3]) * time_base)
+            == (Fraction(index, FPS), Fraction(1, FPS))
+            for index, row in enumerate(rows)
+        )
     print(
-        f"{path.name}  {SIZE[0]} × {SIZE[1]}, 3600 frames, 60 fps, 60 seconds",
+        f"{path.name}  {SIZE[0]} × {SIZE[1]}, {count} frames, {FPS} fps, {DURATION} seconds",
         flush=True,
     )
 
@@ -98,15 +114,16 @@ def verify_exports(directory, scan):
     for ext in ("avif", "mp4"):
         verify_video(directory / f"penguin-christmas.{ext}", scan)
     with Image.open(directory / "penguin-christmas.gif") as gif:
-        assert gif.n_frames == 24 * DURATION and gif.info.get("loop") == 0
+        assert gif.n_frames == GIF_FPS * DURATION and gif.info.get("loop") == 0
         assert gif.size == (640, round(640 * SIZE[1] / SIZE[0] / 2) * 2)
         delays = []
         for i in range(gif.n_frames):
             gif.seek(i)
             delays.append(gif.info["duration"])
         assert sum(delays) == DURATION * 1000
+        assert set(delays) == {1000 // GIF_FPS}
         print(
-            f"GIF fallback  {gif.size}, {gif.n_frames} frames, 60 seconds, infinite loop"
+            f"GIF fallback  {gif.size}, {gif.n_frames} frames, {GIF_FPS} fps, {DURATION} seconds, infinite loop"
         )
 
 

@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 
-from world import DURATION, SIZE
+from timing import DURATION, FPS, GIF_FPS, TIMESCALE
+from world import SIZE
 
 ROOT = Path(__file__).resolve().parent
 sys.path.append(str(ROOT.parent))
@@ -69,14 +70,14 @@ def exports(source, directory, target):
                     "-crf",
                     "30",
                     "-g",
-                    "360",
+                    str(6 * FPS),
                     "-threads",
                     "3",
                     "-svtav1-params",
                     "tune=0",
                     *color,
                     "-movie_timescale",
-                    "60000",
+                    str(TIMESCALE),
                     "-loop",
                     "0",
                     "-f",
@@ -103,10 +104,10 @@ def exports(source, directory, target):
                     "-bufsize",
                     "6000k",
                     "-g",
-                    "180",
+                    str(3 * FPS),
                     *color,
                     "-video_track_timescale",
-                    "60000",
+                    str(TIMESCALE),
                     "-movflags",
                     "+faststart",
                 ],
@@ -128,7 +129,14 @@ def exports(source, directory, target):
                 palette,
             )
             write_gif(
-                width, 24, 24, source, palette, temp, canvas=SIZE, duration=DURATION
+                width,
+                GIF_FPS,
+                24,
+                source,
+                palette,
+                temp,
+                canvas=SIZE,
+                duration=DURATION,
             )
         temp.replace(destination)
     print(f"{destination.name}: {destination.stat().st_size:,} bytes", flush=True)

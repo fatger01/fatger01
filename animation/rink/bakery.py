@@ -78,6 +78,23 @@ def transform(pivot, degrees=0.0, dx=0.0, dy=0.0, sx=1.0, sy=1.0):
     return Pose(a, b, x + dx - a * x - b * y, d, e, y + dy - d * x - e * y)
 
 
+def reach_pose(shoulder, grip, moving_shoulder, moving_grip):
+    """Fit a painted flipper between its shoulder and an independently placed prop."""
+    vx, vy = grip[0] - shoulder[0], grip[1] - shoulder[1]
+    dx, dy = moving_grip[0] - moving_shoulder[0], moving_grip[1] - moving_shoulder[1]
+    axis = atan2(vy, vx) * 180 / pi
+    goal = atan2(dy, dx) * 180 / pi
+    turn = transform(
+        shoulder,
+        goal,
+        dx=moving_shoulder[0] - shoulder[0],
+        dy=moving_shoulder[1] - shoulder[1],
+    )
+    return turn.over(transform(shoulder, sx=hypot(dx, dy) / hypot(vx, vy))).over(
+        transform(shoulder, -axis)
+    )
+
+
 class Cutout:
     def __init__(self, name, places):
         self.image = Image.open(ASSETS / (name + ".webp")).convert("RGBA")
@@ -111,7 +128,7 @@ class Cutout:
 class Actor:
     """The head turns at the neck; the lower part remains planted behind the counter."""
 
-    def __init__(self, body, eyelids, pivot, neck, events):
+    def __init__(self, body, eyelids, pivot, neck, events, pad=17, planted=None):
         self.body, self.pivot, self.neck, self.blinks = body, pivot, neck, events
         self.variants = [body.premult]
         eye = eyelids.image
@@ -127,7 +144,6 @@ class Actor:
             im = body.image.copy()
             im.alpha_composite(patch, (eyelids.x - body.x, eyelids.y - body.y))
             self.variants.append(im.convert("RGBa"))
-        pad = 17
         self.x0, self.y0 = body.x - pad, body.y - pad
         self.width, self.height = body.width + 2 * pad, body.height + 2 * pad
         boxes = []
@@ -148,6 +164,12 @@ class Actor:
         grid = np.asarray(points, dtype=np.float64)
         self.xx, self.yy = grid[..., 0], grid[..., 1]
         self.boxes = boxes
+        self.mobility = 1.0
+        if planted is not None:
+            edge, slope = planted
+            distance = edge + slope * (self.xx - pivot[0]) - self.yy
+            f = np.clip(distance / 27, 0, 1)
+            self.mobility = f * f * (3 - 2 * f)
 
     def blink_index(self, t):
         nearest = min(abs(t - moment) for moment in self.blinks)
@@ -156,6 +178,8 @@ class Actor:
     def draw(self, frame, t, position, head_degrees):
         inv = position.inverse()
         x, y = inv.point(self.xx, self.yy)
+        x = self.xx + (x - self.xx) * self.mobility
+        y = self.yy + (y - self.yy) * self.mobility
         nx, ny = self.neck
         mix = np.clip((ny + 21 - y) / 39, 0.0, 1.0)
         mix = mix * mix * (3 - 2 * mix)
@@ -182,75 +206,135 @@ class Actor:
 
 # The bag returns above its starting point while the helper nudges the next biscuit.
 # Each coordinate is the actual nozzle, in the same space as the painted star.
+# Six spokes, with a branch on each. Between strokes the chef raises the
+# nozzle into the air to turn the bag or look over at the red helper.
 PIPING = (
-    (0, 399, 238, 0),
-    (1.7, 399, 238, 0),
-    (3.2, 401, 251, 1),
-    (6.2, 409, 238, 1),
-    (7.6, 405, 246, 1),
-    (9.1, 415, 243, 1),
-    (10, 414, 234, 0),
-    (12.1, 400, 240, 0),
-    (13.2, 402, 252, 1),
-    (16.8, 431, 250, 1),
-    (18.4, 418, 252, 1),
-    (19.8, 425, 257, 1),
-    (21.1, 423, 245, 0),
-    (23, 404, 240, 0),
-    (24.1, 403, 253, 1),
-    (27.9, 422, 266, 1),
-    (29.1, 413, 260, 1),
-    (30.7, 415, 268, 1),
-    (32.1, 406, 242, 0),
-    (34.4, 402, 252, 1),
-    (37.9, 401, 271, 1),
-    (39.3, 401, 263, 1),
-    (40.6, 394, 266, 1),
-    (41.9, 396, 239, 0),
+    (0, 399, 236, 0),
+    (1.2, 396, 229, 0),
+    (2.7, 401, 251, 1),
+    (4.3, 410, 237, 1),
+    (5.3, 406, 245, 1),
+    (6.5, 417, 241, 1),
+    (7.5, 414, 230, 0),
+    (8.9, 409, 212, 0),
+    (10.1, 400, 220, 0),
+    (11.2, 402, 252, 1),
+    (13.0, 434, 248, 1),
+    (14.0, 420, 250, 1),
+    (15.4, 427, 256, 1),
+    (16.4, 427, 238, 0),
+    (17.9, 415, 211, 0),
+    (19.2, 410, 221, 0),
+    (20.4, 403, 252, 1),
+    (22.8, 426, 268, 1),
+    (24.1, 414, 260, 1),
+    (25.4, 416, 270, 1),
+    (26.5, 409, 247, 0),
+    (28.2, 395, 215, 0),
+    (30.0, 397, 206, 0),
+    (31.9, 401, 220, 0),
+    (33.4, 402, 252, 1),
+    (36.0, 401, 272, 1),
+    (37.4, 400, 260, 1),
+    (38.7, 393, 268, 1),
+    (39.8, 393, 242, 0),
+    (41.2, 387, 216, 0),
+    (42.6, 395, 224, 0),
     (43.8, 403, 252, 1),
-    (47.4, 377, 261, 1),
-    (48.7, 388, 256, 1),
-    (50.3, 382, 253, 1),
-    (51.6, 389, 239, 0),
-    (53.2, 401, 251, 1),
-    (56.6, 383, 243, 1),
-    (57.9, 391, 247, 1),
-    (59.1, 399, 238, 0),
-    (60, 399, 238, 0),
+    (46.3, 374, 262, 1),
+    (47.7, 390, 256, 1),
+    (48.9, 378, 252, 1),
+    (50.0, 380, 238, 0),
+    (51.5, 383, 212, 0),
+    (53.0, 394, 223, 0),
+    (54.1, 402, 252, 1),
+    (56.7, 378, 242, 1),
+    (57.6, 391, 247, 1),
+    (58.5, 387, 239, 1),
+    (59.2, 396, 231, 0),
+    (60, 399, 236, 0),
 )
 SIFTING = ((1.6, 7.3), (13.6, 19.5), (27.8, 35.2), (43.8, 49.9), (53.3, 57.8))
-SMALL_COOKIE = (
-    (0, 0),
-    (7.8, 0),
-    (10.2, -1),
-    (19.8, -1),
-    (22.6, 0.27),
-    (31.8, 0.27),
-    (34, 0.74),
-    (42, 0.74),
-    (45.7, -0.45),
-    (53.1, -0.45),
-    (57.7, 0),
-    (60, 0),
+
+# Contact, travel along/across the tray and rotation; the fingers reach the
+# actual crust before the helper slides or lifts the small star.
+HELPER = (
+    (0, 0, 0, 0, 0),
+    (3.3, 0, 0, 0, 0),
+    (5.0, 1, 0, 0, 0),
+    (5.6, 1, 0, 0, 0),
+    (7.6, 1, -12, -2, -21),
+    (8.8, 1, -10, -2, -12),
+    (10.0, 0, -10, -2, -12),
+    (14.0, 0, -10, -2, -12),
+    (15.9, 1, -10, -2, -12),
+    (16.4, 1, -10, -2, -12),
+    (18.0, 1, -8, -13, -7),
+    (19.8, 1, 0, -29, 24),
+    (21.8, 1, 3, -31, 39),
+    (23.2, 1, 0, -27, 19),
+    (24.8, 1, 1, -8, 8),
+    (26.0, 1, 2, -1, 7),
+    (27.1, 0, 2, -1, 7),
+    (31.2, 0, 2, -1, 7),
+    (32.5, 1, 2, -1, 7),
+    (34.7, 1, -6, -1, -20),
+    (36.5, 1, 3, -1, 11),
+    (38.2, 0, 3, -1, 11),
+    (40.7, 0, 3, -1, 11),
+    (42.2, 1, 3, -1, 11),
+    (42.8, 1, 3, -1, 11),
+    (44.5, 1, 10, -17, 35),
+    (46.3, 1, 9, -25, 47),
+    (48.3, 1, 4, -21, 21),
+    (50.2, 1, 0, -4, 0),
+    (51.1, 1, 0, 0, 0),
+    (52.5, 0, 0, 0, 0),
+    (55.4, 0, 0, 0, 0),
+    (56.6, 1, 0, 0, 0),
+    (57.9, 1, 2, -1, 8),
+    (59.0, 1, 0, 0, 0),
+    (60, 0, 0, 0, 0),
 )
+# The shopper reaches for the foot of the gingerbread figure, raises it clear
+# of the shelf, then turns it in the light before replacing it.
 PICKUP = (
-    (0, 0, 0),
-    (3.8, 0, 0),
-    (7.1, 0.95, 0.13),
-    (10.4, 1, 0.9),
-    (13.8, 0.88, -0.18),
-    (17.7, 0, 0),
-    (22.4, 0, 0),
-    (25.5, 0.76, 0.1),
-    (28.5, 0.92, -0.66),
-    (32.4, 1, 0.2),
-    (36.1, 0, 0),
-    (41.5, 0, 0),
-    (45.6, 1, 0.55),
-    (49.7, 0.94, -0.35),
-    (52.7, 1, 0.16),
-    (56.9, 0, 0),
-    (60, 0, 0),
+    (0, 0.43, 0, 0),
+    (1.7, 1, 0, 0),
+    (2.35, 1, 0, 0),
+    (4.2, 1, 0.68, 0),
+    (6.3, 1, 1, 0.32),
+    (8.5, 1, 0.94, 0.90),
+    (10.4, 1, 0.88, -0.45),
+    (11.7, 1, 0.96, -0.13),
+    (13.4, 1, 0.39, 0.05),
+    (14.9, 1, 0, 0),
+    (15.7, 1, 0, 0),
+    (17.5, 0, 0, 0),
+    (20.2, 0.1, 0, 0),
+    (22, 1, 0, 0),
+    (22.7, 1, 0, 0),
+    (24.8, 1, 0.84, -0.3),
+    (26.9, 1, 1, -0.84),
+    (28.5, 1, 1, -0.42),
+    (30.3, 1, 0.93, 0.65),
+    (32, 1, 0.72, 0.15),
+    (34.2, 1, 0, 0),
+    (35, 1, 0, 0),
+    (36.8, 0, 0, 0),
+    (38.7, 0.1, 0, 0),
+    (40.8, 1, 0, 0),
+    (41.6, 1, 0, 0),
+    (44.4, 1, 1, 0.5),
+    (46.1, 1, 1, 0.99),
+    (47.9, 1, 0.87, -0.36),
+    (49.6, 1, 0.92, -0.72),
+    (51.5, 1, 0.97, 0.1),
+    (53.3, 1, 0.53, 0.2),
+    (55.5, 1, 0, 0),
+    (56.3, 1, 0, 0),
+    (57.9, 0.13, 0, 0),
+    (60, 0.43, 0, 0),
 )
 
 
@@ -299,13 +383,21 @@ class Layer:
                 (1.1, 8.8, 16.8, 24.94, 31.0, 40.2, 49.5, 57.8),
             ),
         }
+        support = {"helper": (261, 0.47), "piper": (238, -0.07), "buyer": (329, 0)}
         self.actors = {
-            n: Actor(self.parts[n], self.parts["blink_" + n], *v)
+            n: Actor(
+                self.parts[n],
+                self.parts["blink_" + n],
+                *v,
+                pad=17 if n == "sifter" else 36,
+                planted=support.get(n),
+            )
             for n, v in settings.items()
         }
         self._make_grains()
-        self.wet_samples = [(i / 18, *between(i / 18, PIPING)) for i in range(1081)]
+        self.wet_samples = [(i / 30, *between(i / 30, PIPING)) for i in range(1801)]
         self.wet_times = [p[0] for p in self.wet_samples]
+        self.shadow_y, self.shadow_x = np.mgrid[-13:14, -30:31]
 
     def prepare(self, base):
         self.parts["clean"].fixed(base)
@@ -369,7 +461,7 @@ class Layer:
     def _wet_icing(self, frame, t):
         first = bisect_right(self.wet_times, t - 2.4)
         last = bisect_right(self.wet_times, t)
-        pts = self.wet_samples[max(0, first - 1) : last]
+        pts = self.wet_samples[max(0, first - 1) : last] + [(t, *between(t, PIPING))]
         if len(pts) < 2:
             return
         z = 3
@@ -380,63 +472,91 @@ class Layer:
             if min(a[3], b[3]) < 0.92:
                 continue
             # Fresh raised icing has a briefly glossy edge, then settles into the painted pattern.
-            opacity = round(157 * (1 - ease((t - b[0]) / 2.4)))
+            opacity = round(208 * (1 - ease((t - b[0]) / 2.4)))
             x1, y1 = (a[1] - x0) * z, (a[2] - y0 + 1.2) * z
             x2, y2 = (b[1] - x0) * z, (b[2] - y0 + 1.2) * z
             d.line(
                 (x1, y1 + 1.5, x2, y2 + 1.5),
-                fill=(201, 157, 104, opacity // 2),
-                width=4,
+                fill=(180, 122, 88, opacity // 2),
+                width=5,
             )
-            d.line((x1, y1, x2, y2), fill=(255, 250, 226, opacity), width=4)
+            d.line((x1, y1, x2, y2), fill=(255, 252, 239, opacity), width=5)
         small = overlay.resize((75, 47), Image.Resampling.LANCZOS)
         frame.paste(small, (x0, y0 + Y_ORIGIN), small)
+
+    def _shadow(self, frame, center, height):
+        x, y = center
+        spread = 1 + 0.48 * height
+        sx = (self.shadow_x - x + round(x)) / (13.8 * spread)
+        sy = (self.shadow_y - y + round(y)) / (2.8 * spread)
+        alpha = np.uint8((72 - 54 * height) * np.exp(-0.5 * (sx * sx + sy * sy)))
+        mask = Image.fromarray(alpha)
+        x0, y0 = round(x) - 30, round(y) - 13 + Y_ORIGIN
+        frame.paste((88, 49, 40), (x0, y0, x0 + 61, y0 + 27), mask)
 
     def draw(self, frame, t):
         t = t % PERIOD
         p = self.parts
         active, green, sieve = sift_motion(t)
         pipe_x, pipe_y, touch = between(t, PIPING)
-        (nudge,) = between(t, SMALL_COOKIE)
-        lift, show = between(t, PICKUP)
+        contact, star_x, star_y, star_angle = between(t, HELPER)
+        reach, lift, show = between(t, PICKUP)
+        # The piper leans over the icing, then stands back and looks toward
+        # the small sample star the helper is about to present.
+        exchange = window(t, 26.4, 32.6, 1.65) + 0.80 * window(t, 49.7, 53.7, 1.35)
         purple = transform(
-            (365, 241),
-            -0.042 * (pipe_x - 399) + 0.75 * wave(t, 5, 0.3),
-            dx=0.55 * wave(t, 3),
-            dy=-0.38 * wave(t, 14),
-            sy=1 + 0.002 * wave(t, 14, 0.4),
+            (367, 239),
+            0.102 * (pipe_x - 400) + 2.4 * exchange + 0.9 * wave(t, 5, 0.3),
+            dx=1.5 * exchange + 0.65 * wave(t, 3),
+            dy=3.0 * touch - 2.0 * exchange - 0.7 * wave(t, 14),
         )
         red_lean = (
-            window(t, 7.5, 12.9, 1.2)
-            + 0.7 * window(t, 19.0, 23.1, 1.25)
-            + window(t, 43, 46.8, 1.5)
+            0.82 * contact
+            + 0.38 * window(t, 7.1, 11.8, 1.4)
+            - 0.70 * window(t, 18.5, 23.8, 1.5)
         )
         red = transform(
-            (518, 273),
-            -2.8 * red_lean + 1.05 * wave(t, 4, 0.7),
-            dy=0.6 * wave(t, 11),
-            sy=1 + 0.0022 * wave(t, 11),
+            (524, 272),
+            -5.3 * red_lean + 1.26 * wave(t, 4, 0.7),
+            dx=-1.4 * contact,
+            dy=1.0 * wave(t, 11) - 1.6 * (-star_y / 31),
         )
         yellow = transform(
-            (847, 326),
-            -2.25 * lift - 0.6 * show + 0.72 * wave(t, 3, 0.4),
-            dx=0.85 * lift,
-            dy=-0.52 * wave(t, 13, 0.85),
-            sy=1 + 0.0025 * wave(t, 13),
+            (850, 327),
+            4.6 * reach - 9.5 * lift + 1.2 * show + 0.70 * wave(t, 3, 0.4),
+            dx=0.8 * reach,
+            dy=-0.8 * wave(t, 13, 0.85) - 1.5 * reach,
         )
         self.actors["sifter"].draw(frame, t, green, 2.8 * wave(t, 3) - 1.5 * active)
         self.actors["piper"].draw(
-            frame, t, purple, 2.2 * wave(t, 4, 0.6) + 0.082 * (pipe_x - 400)
+            frame,
+            t,
+            purple,
+            -0.135 * (pipe_x - 401)
+            + 4.8 * touch
+            - 8.6 * exchange
+            + 1.45 * wave(t, 4, 0.6),
         )
         self.actors["helper"].draw(
-            frame, t, red, -2.6 * red_lean + 2.4 * wave(t, 3, 0.35)
+            frame,
+            t,
+            red,
+            -4.4 * contact
+            + 10.2 * (-star_y / 31)
+            - 4.7 * exchange
+            + 1.8 * wave(t, 3, 0.35),
         )
         self.actors["buyer"].draw(
-            frame, t, yellow, -4.9 * lift + 1.8 * show + 1.5 * wave(t, 4)
+            frame, t, yellow, -9.2 * lift + 4.2 * show + 2.8 * reach + 1.3 * wave(t, 4)
         )
         p["counter_edge"].fixed(frame)
-        # The red helper steadies the rim and nudges the small star beside its right flipper.
-        star = transform((474, 278), 12 * nudge, dx=3.9 * nudge, dy=0.7 * nudge)
+        star = transform((474, 278), star_angle, dx=star_x, dy=star_y)
+        star_height = min(1, max(0, -star_y / 31))
+        self._shadow(
+            frame,
+            (474 + star_x * 0.64 - 1.6 * star_height, 282.6 + 0.65 * star_height),
+            star_height,
+        )
         p["crumb_star"].draw(frame, star)
         self._sugar(frame, t)
         self._wet_icing(frame, t)
@@ -462,42 +582,42 @@ class Layer:
         grip = (363, 185)
         sx, sy = purple.point(*root)
         gx, gy = bag.point(*grip)
-        rest_axis = atan2(grip[1] - root[1], grip[0] - root[0]) * 180 / pi
-        new_axis = atan2(gy - sy, gx - sx) * 180 / pi
-        reach = hypot(gx - sx, gy - sy) / hypot(grip[0] - root[0], grip[1] - root[1])
-        joint = transform(root, new_axis, dx=sx - root[0], dy=sy - root[1])
-        forearm = joint.over(transform(root, sx=reach)).over(
-            transform(root, -rest_axis)
-        )
+        forearm = reach_pose(root, grip, (sx, sy), (gx, gy))
         p["pipe_flipper"].draw(frame, forearm)
-        far = red.over(transform((460, 229), 1.8 * wave(t, 4) - 3.3 * red_lean))
+        point = window(t, 27.0, 32.7, 1.35) + 0.78 * window(t, 50, 54, 1.1)
+        far = red.over(
+            transform((462, 229), 28.0 * point - 5.6 * red_lean + 2.6 * wave(t, 4))
+        )
         p["helper_far"].draw(frame, far)
-        near = red.over(
-            transform(
-                (540, 245),
-                4.5 * nudge - 5.6 * red_lean,
-                dx=1.8 * nudge - 1.7 * red_lean,
-            )
+        # A hand rides the same point on the small cookie from first contact
+        # to release. Its shoulder follows the shifting weight of the helper.
+        root, fingertip = (541, 244), (497, 270)
+        sx, sy = red.point(*root)
+        free = red.over(transform(root, 3.5 * wave(t, 5, 0.8) - 6 * point)).point(
+            *fingertip
         )
-        p["helper_near"].draw(frame, near)
-        # Foreshortening brings the raised flipper and biscuit in towards the buyer's face.
-        pivot = (837, 256)
-        axis = -33.4
-        shorten = (
-            transform(pivot, axis)
-            .over(transform(pivot, sx=1 - 0.21 * lift))
-            .over(transform(pivot, -axis))
+        held = star.point(491, 280)
+        target = tuple(a + (b - a) * contact for a, b in zip(free, held))
+        p["helper_near"].draw(frame, reach_pose(root, fingertip, (sx, sy), target))
+
+        # Raise the actual biscuit before it can move sideways off the shelf.
+        # The outer corner at the shopper's fingertip is the rotation centre.
+        grip = (916, 203)
+        toe = (927, 201)
+        raised = (
+            toe[0] - 25 * lift + 6.8 * show,
+            toe[1] - 32 * lift - 8.5 * sin(pi * lift) - 2.5 * show,
         )
-        arm = yellow.over(
-            transform(pivot, -10.2 * lift - 3.7 * show + 0.7 * wave(t, 5) * (1 - lift))
-        ).over(shorten)
-        p["buyer_arm"].draw(frame, arm)
-        hx, hy = arm.point(916, 205)
-        grasp = ease(lift / 0.22)
         biscuit = transform(
-            (916, 205),
-            -8.2 * lift + 16.3 * show,
-            dx=(hx - 916) * grasp,
-            dy=(hy - 205) * grasp - 0.65 * lift,
+            toe,
+            -10.5 * lift + 24.0 * show,
+            dx=raised[0] - toe[0],
+            dy=raised[1] - toe[1],
         )
+        waist = yellow.point(890 + 2 * wave(t, 5, 0.1), 229 + 1.8 * wave(t, 7))
+        desired = tuple(a + (b - a) * reach for a, b in zip(waist, raised))
+        root = (837, 257)
+        arm = reach_pose(root, grip, yellow.point(*root), desired)
+        self._shadow(frame, (923.3 - 8.3 * lift, 203.4 - 0.7 * lift), lift)
+        p["buyer_arm"].draw(frame, arm)
         p["display_cookie"].draw(frame, biscuit)

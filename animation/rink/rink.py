@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from math import atan2, ceil, cos, floor, pi, sin
@@ -12,12 +13,12 @@ import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 from scipy import ndimage
 from scipy.interpolate import CubicSpline, PchipInterpolator
-from scipy.spatial import Delaunay
+from walker import Walker
 
 
 PERIOD = 60.0
 TAU = 2 * pi
-RATE = 120
+RATE = 180
 N = int(PERIOD * RATE)
 CAST = ("green", "pink", "red", "child")
 ASSETS = Path(__file__).resolve().parent / "assets" / "rink"
@@ -39,169 +40,250 @@ def pulse(times, a, b, c, d):
     return ramp(times, a, b) * (1 - ramp(times, c, d))
 
 
-def closed_curve(keys, time):
-    keys = np.asarray(keys, dtype=float)
-    return CubicSpline(keys[:, 0], keys[:, 1:], bc_type="periodic", axis=0)(time)
+def paced_curve(keys, time, sections, bend_length=22):
+    """Redistribute travel by arc length, including depth foreshortening.
+
+    The duet shares exact handhold times. On either side of a handhold the
+    time correction eases to zero, so the partners join at their skating speed.
+    """
+    knots = np.asarray(keys, dtype=float)
+    path = CubicSpline(knots[:, 0], knots[:, 1:], bc_type="periodic", axis=0)
+    samples = np.arange(N + 1) / RATE
+    projection = np.array((1, 1.18))
+    lengths = np.linalg.norm(np.diff(path(samples), axis=0) * projection, axis=1)
+    tangent = path(samples, 1) * projection
+    change = path(samples, 2) * projection
+    cross = tangent[:, 0] * change[:, 1] - tangent[:, 1] * change[:, 0]
+    bend = np.abs(cross) / np.maximum(np.linalg.norm(tangent, axis=1), 1.0) ** 3
+    # Spend modestly more time on a tight edge than on an open straight.
+    cost = np.sqrt(1 + bend_length * np.minimum(bend, 0.11))
+    arc = np.r_[0, np.cumsum(lengths * (cost[1:] + cost[:-1]) * 0.5)]
+    clock = time.copy()
+    for start, end, ease_time in sections:
+        window = (time >= start) & (time <= end)
+        local = time[window]
+        a, b = np.interp([start, end], samples, arc)
+        target = a + (b - a) * (local - start) / (end - start)
+        uniform = np.interp(target, arc, samples)
+        if ease_time:
+            weight = ramp(local, start, start + ease_time) * (
+                1 - ramp(local, end - ease_time, end)
+            )
+            clock[window] += (uniform - local) * weight
+        else:
+            clock[window] = uniform
+    return path(clock)
 
 
-def continuous_heading(xy):
+def glide_heading(xy, time, source):
+    """The shoulders anticipate the broad curve instead of snapping at its apex."""
     velocity = (np.roll(xy, -1, axis=0) - np.roll(xy, 1, axis=0)) * (RATE / 2)
-    # The depth axis projects to a shallower angle than a turn in real space.
-    return np.unwrap(np.arctan2(velocity[:, 0], velocity[:, 1] * 2.55)), velocity
+    heading = np.unwrap(np.arctan2(velocity[:, 0], 2.55 * velocity[:, 1]))
+    winding = round((heading[-1] - heading[0]) / TAU) * TAU * time / PERIOD
+    angle = winding + ndimage.gaussian_filter1d(
+        heading - winding, 1.0 * RATE, mode="wrap"
+    )
+    near_start = np.minimum(time, PERIOD - time)
+    original = np.angle(np.exp(1j * (source - angle[0])))
+    return angle + original * (1 - ramp(near_start, 0, 5))
 
 
-def pose_angle(heading, template):
-    return template + TAU * round((heading - template) / TAU)
+def pair_holds(time):
+    original = 1 - ramp(time, 5.0, 8.0) + ramp(time, 53.2, 57.0)
+    reverse = pulse(time, 22.8, 26.2, 33.0, 36.8)
+    return original - reverse
+
+
+def duet(time):
+    # Two exchanges, on opposite ends of the rink. Each partner passes on a
+    # different depth lane. In the middle they rejoin with the hands mirrored.
+    keys = [
+        (0, 330.8, 720.0, 463.0, 723.0),
+        (3, 411, 718, 543, 721),
+        (6, 497, 702, 629, 706),
+        (10, 615, 662, 749, 735),
+        (13, 705, 638, 822, 754),
+        (16, 794, 630, 864, 734),
+        (18.5, 850, 639, 844, 700),
+        (21, 882, 668, 783, 700),
+        (23.2, 853, 700, 724, 708),
+        (26.2, 756, 729, 624, 732),
+        (29, 679, 742, 547, 745),
+        (33, 562, 751, 430, 754),
+        (36.5, 467, 731, 325, 751),
+        (39.5, 393, 688, 251, 743),
+        (42.5, 317, 651, 201, 723),
+        (45.3, 247, 630, 187, 699),
+        (47.5, 202, 638, 224, 696),
+        (49.5, 176, 661, 272, 702),
+        (52, 183, 687, 316, 715),
+        (55, 221, 704, 353, 714),
+        (57, 259, 712, 391, 715),
+        (60, 330.8, 720.0, 463.0, 723.0),
+    ]
+    points = np.asarray(keys)
+    sections = [(6, 26.2, 2.0), (33, 57, 2.0)]
+    positions = [paced_curve(points[:, (0, a, a + 1)], time, sections) for a in (1, 3)]
+    hold = pair_holds(time)
+    scale_rate = (0.00130, 0.00134)
+    reference_y = (721.5, 722.3)
+    # Reconstruct the two blade positions from one shared painted hand, with
+    # each actor's own depth scale. This avoids a sliding fingertip at contact.
+    a, b = positions
+    grip_x = a[:, 0] + (b[:, 0] - a[:, 0]) * GRIP[0][0] / (GRIP[0][0] - GRIP[1][0])
+    middle_y = (a[:, 1] + b[:, 1]) * 0.5
+    grip_y = middle_y - 82.6 * (1 + (middle_y - 721.5) * 0.00132)
+    for i, xy in enumerate(positions):
+        hx, hy = GRIP[i]
+        rate = scale_rate[i]
+        level = reference_y[i]
+        y = (grip_y - hy * (1 - rate * level)) / (1 + hy * rate)
+        scale = 1 + (y - level) * rate
+        x = grip_x - np.sign(hold) * hx * scale
+        xy += np.abs(hold[:, None]) * (np.column_stack((x, y)) - xy)
+    # When travelling backward the shoulders open toward the partner. Both
+    # reach the mirrored source pose before taking the hand for the second duet.
+    angles = [
+        [
+            (0, 58),
+            (5.3, 58),
+            (9, 88),
+            (13, 107),
+            (16, 82),
+            (19, 48),
+            (21, 4),
+            (24, -44),
+            (26.2, -58),
+            (33, -58),
+            (37, -94),
+            (41, -129),
+            (44.5, -115),
+            (47.5, -70),
+            (49.8, -25),
+            (52.5, 20),
+            (57, 58),
+            (60, 58),
+        ],
+        [
+            (0, -58),
+            (5.3, -58),
+            (9, -67),
+            (12, -56),
+            (15, -22),
+            (18, 29),
+            (21, 67),
+            (23, 77),
+            (26.2, 58),
+            (33, 58),
+            (37, 94),
+            (41, 118),
+            (44.3, 91),
+            (47.4, 50),
+            (51, 2),
+            (54, -37),
+            (57, -58),
+            (60, -58),
+        ],
+    ]
+    facing = []
+    for i, knots in enumerate(angles):
+        knots = np.asarray(knots)
+        raw = PchipInterpolator(knots[:, 0], np.deg2rad(knots[:, 1]))(time)
+        raw = ndimage.gaussian_filter1d(raw, 0.18 * RATE, mode="wrap")
+        # Keep the original drawn hand rigid while actually held.
+        target = np.sign(hold) * SOURCE_YAW[i]
+        facing.append(raw + np.abs(hold) ** 4 * (target - raw))
+    return positions, facing, hold
+
+
+def solo_routes(time):
+    # A long free edge is followed by a travelling rotation. Both passes
+    # take the full oval; there is no checked pivot in one screen location.
+    red_keys = [
+        (0, 1001.5, 704.7),
+        (3, 932, 726),
+        (6, 877, 714),
+        (9, 840, 681),
+        (12, 844, 645),
+        (15, 897, 620),
+        (18, 978, 609),
+        (21, 1037, 625),
+        (24, 1061, 657),
+        (27, 1034, 693),
+        (30, 967, 718),
+        (34, 845, 731),
+        (38, 734, 705),
+        (41, 668, 674),
+        (44, 672, 634),
+        (47, 744, 611),
+        (50, 850, 602),
+        (53, 962, 608),
+        (56, 1031, 635),
+        (58, 1044, 667),
+        (60, 1001.5, 704.7),
+    ]
+    child_keys = [
+        (0, 749, 862.4),
+        (2.8, 790, 865),
+        (5.5, 808, 850),
+        (8.5, 795, 832),
+        (12, 742, 818),
+        (17, 639, 810),
+        (23, 507, 814),
+        (28, 414, 827),
+        (32, 385, 844),
+        (36, 407, 863),
+        (40, 477, 878),
+        (45, 573, 883),
+        (50, 644, 870),
+        (54, 677, 856),
+        (57, 706, 853),
+        (60, 749, 862.4),
+    ]
+    # Subtle pushes change the pace, but the blades keep advancing through
+    # every part of the route, including the child's looks toward the crowd.
+    red_clock = time - 0.43 * np.sin(TAU * 2 * time / PERIOD)
+    child_clock = (
+        time
+        + 0.28 * np.sin(TAU * 3 * time / PERIOD)
+        + 0.09 * np.sin(TAU * 6 * time / PERIOD)
+    )
+    red = paced_curve(red_keys, red_clock, [(0, PERIOD, 0)])
+    child = paced_curve(child_keys, child_clock, [(0, PERIOD, 0)], bend_length=5)
+    yaw = glide_heading(red, time, SOURCE_YAW[2])
+    # Integrate a gradually engaged edge: the turn has a constant-speed
+    # middle and an eased entry/exit, spread over a moving diagonal.
+    rotation = pulse(time, 21.0, 24.4, 34.1, 37.5)
+    progress = (np.cumsum(rotation) - 0.5 * rotation) / np.sum(rotation)
+    yaw -= TAU * progress
+    return [red, child], [yaw, glide_heading(child, time, SOURCE_YAW[3])]
 
 
 class Tracks:
-    """Sampled at 120 Hz, including continuous velocities at the loop seam."""
+    """Continuous authored routes sampled twice per full-resolution film frame."""
 
     def __init__(self):
         t = np.arange(N) / RATE
-        center = closed_curve(
-            [
-                (0, 409.5, 721.5),
-                (5, 552, 710),
-                (10, 682, 683),
-                (15, 752, 674),
-                (20, 771, 692),
-                (24, 731, 718),
-                (28, 631, 744),
-                (32, 514, 753),
-                (37, 391, 738),
-                (41, 305, 712),
-                (45, 262, 685),
-                (49, 264, 668),
-                (53, 297, 682),
-                (56, 327, 703),
-                (60, 409.5, 721.5),
-            ],
-            t,
-        )
-        first = pulse(t, 6.0, 10.6, 24.1, 29.0)
-        second = pulse(t, 34.0, 38.0, 51.5, 55.5)
-        free = first + second
-        orbit = TAU * ramp(t, 35.0, 53.0)
-        plane_scale = 1 + 0.00135 * (center[:, 1] - 721.5)
-        positions = []
-        for i, (hx, hy) in enumerate(GRIP):
-            sign = (-1, 1)[i]
-            x = center[:, 0] - hx * plane_scale * np.cos(orbit)
-            y = center[:, 1] + sign * (1.5 + 43 * np.sin(orbit)) * plane_scale
-            x += sign * (51 * first + 16 * second) * plane_scale
-            y += sign * first * (31 + 7 * np.sin((t - 8) * 0.31))
-            positions.append(np.column_stack((x, y)))
-
-        # A broad travelling figure eight. Near the right-hand cusp the soloist
-        # checks her arms and completes a turn on a single, slowly moving blade.
-        red_keys = [
-            (0, 1001.5, 704.7),
-            (4, 1052, 656),
-            (8, 989, 615),
-            (12, 850, 605),
-            (16, 735, 612),
-            (20, 677, 638),
-            (23, 711, 676),
-            (26, 819, 710),
-            (29, 913, 740),
-            (30.5, 935, 741),
-            (32, 947, 737),
-            (33.6, 955, 733),
-            (35, 974, 718),
-            (38, 1034, 675),
-            (41, 1037, 642),
-            (45, 954, 609),
-            (48, 838, 605),
-            (51, 733, 624),
-            (54, 704, 663),
-            (57, 823, 707),
-            (60, 1001.5, 704.7),
-        ]
-        positions.append(closed_curve(red_keys, (-t) % PERIOD))
-
-        # Arc length advances monotonically. Equal progress values create an
-        # actual rest by the rail, with zero approach/departure velocity.
-        child_keys = [
-            (0, 749, 862.4),
-            (6, 833, 841),
-            (12, 868, 815),
-            (18, 826, 794),
-            (25, 693, 787),
-            (32, 559, 793),
-            (39, 477, 809),
-            (43, 467, 828),
-            (48, 520, 848),
-            (55, 648, 865),
-            (60, 749, 862.4),
-        ]
-        secs = np.array([0, 7.5, 14.8, 18.8, 25, 32.5, 43, 47.2, 52.2, 60])
-        phase = np.array([0, 7.6, 13.3, 13.3, 22, 30.8, 40.5, 40.5, 47.6, 60])
-        distance = PchipInterpolator(
-            np.r_[secs[:-1] - 60, secs, secs[1:] + 60],
-            np.r_[phase[:-1] - 60, phase, phase[1:] + 60],
-        )
-        child_t = distance(t)
-        child_xy = closed_curve(child_keys, child_t)
-        child_xy[:, 1] += 25 * pulse(t, 21, 26, 36, 40)
-        positions.append(child_xy)
+        positions, facing, hold = duet(t)
+        solo, yaw = solo_routes(t)
         self.sampled = []
-        for i, xy in enumerate(positions):
-            yaw, velocity = continuous_heading(xy)
+        for i, (xy, yaw) in enumerate(zip(positions + solo, facing + yaw)):
+            velocity = (np.roll(xy, -1, axis=0) - np.roll(xy, 1, axis=0)) * (RATE / 2)
             speed = np.hypot(velocity[:, 0], velocity[:, 1])
-            if i < 2:
-                acted = np.full_like(t, SOURCE_YAW[i])
-                for a, b, c, d in [(6.0, 10.6, 24.1, 29.0), (34.0, 38.0, 51.5, 55.5)]:
-                    active = (t >= a) & (t <= d)
-                    window = t[active]
-                    travel = yaw[active].copy()
-                    # Partners already facing one another sometimes skate back-
-                    # wards for the first phrase before opening their shoulders.
-                    if i == 1 and a == 6.0:
-                        travel += pi
-                    start = pose_angle(travel[0], SOURCE_YAW[i])
-                    end = pose_angle(travel[-1], SOURCE_YAW[i])
-                    acted[active] = (
-                        (1 - ramp(window, a, b)) * start
-                        + pulse(window, a, b, c, d) * travel
-                        + ramp(window, c, d) * end
-                    )
-                yaw = np.unwrap(acted)
-            elif i == 2:
-                yaw += TAU * ramp(t, 25.2, 30.4)
-            else:
-                # Consult the path tangent, including during a resting hold.
-                before = closed_curve(child_keys, (child_t - 0.008) % 60)
-                after = closed_curve(child_keys, (child_t + 0.008) % 60)
-                tangent = after - before
-                yaw = np.unwrap(np.arctan2(tangent[:, 0], 2.55 * tangent[:, 1]))
-            if i >= 2:
-                # Both turn their attention toward the original photographer's
-                # side of the rink as they glide through the reference pose.
-                look = 1 - ramp(np.minimum(t, PERIOD - t), 0.25, 2.6)
-                towards = np.arctan2(
-                    np.sin(SOURCE_YAW[i] - yaw), np.cos(SOURCE_YAW[i] - yaw)
-                )
-                yaw += towards * look
-            turn_rate = (
-                (np.roll(np.unwrap(yaw), -1) - np.roll(np.unwrap(yaw), 1)) * RATE / 2
-            )
-            turn_rate[0] = turn_rate[1]
-            turn_rate[-1] = turn_rate[-2]
-            # Stroke timing follows actual distance covered. The final stride
-            # ends at an integral phase so the moving feet also loop cleanly.
+            # Circular differences work on both sides of north and at the seam.
+            ahead = np.roll(yaw, -1) - np.roll(yaw, 1)
+            turn_rate = np.angle(np.exp(1j * ahead)) * (RATE / 2)
             arc = np.r_[0, np.cumsum((speed + np.roll(speed, 1))[1:] / (2 * RATE))]
             total = arc[-1] + (speed[-1] + speed[0]) / (2 * RATE)
-            pitch = (69.0, 58.0, 78.0, 43.0)[i]
+            pitch = (72.0, 67.0, 78.0, 49.0)[i]
             phase = TAU * (
-                arc / total * max(1, round(total / pitch)) + (0.14, 0.60, 0.35, 0.81)[i]
+                arc / total * round(total / pitch) + (0.14, 0.60, 0.35, 0.81)[i]
             )
-            push = np.minimum(1, speed / (34, 31, 47, 17)[i])
-            curve = np.clip(turn_rate, -1.3, 1.3)
-            lean = np.rad2deg(np.arctan(-0.075 * curve)) * np.minimum(1, speed / 30)
-            lean += np.sin(phase) * push * (1.9, 1.55, 2.3, 0.72)[i]
+            push = np.tanh(speed / (31, 29, 36, 16)[i])
+            edge = np.rad2deg(np.arctan(-0.072 * turn_rate)) * np.tanh(speed / 23)
+            lean = edge + np.sin(phase) * push * (1.7, 1.5, 2.0, 0.8)[i]
             if i == 2:
-                lean += 4.8 * pulse(t, 24, 25.4, 29.5, 31)
+                lean += 3.4 * pulse(t, 21, 24.3, 34, 37.5)
             if i == 3:
                 lean *= 0.35
             depth = (
@@ -209,11 +291,11 @@ class Tracks:
                 + (xy[:, 1] - (721.5, 722.3, 704.7, 862.4)[i])
                 * (0.00130, 0.00134, 0.00152, 0.00115)[i]
             )
-            gesture = np.zeros_like(t)
-            if i == 3:
-                gesture = pulse(t, 15.0, 16.25, 17.0, 18.65) - 0.80 * pulse(
-                    t, 43.3, 44.6, 45.45, 47.05
-                )
+            gesture = (
+                pulse(t, 11, 13.2, 14.2, 16.5) - 0.85 * pulse(t, 38, 40.2, 41.5, 44.5)
+                if i == 3
+                else np.zeros_like(t)
+            )
             state = np.column_stack(
                 (
                     xy,
@@ -226,7 +308,7 @@ class Tracks:
                     lean,
                     depth,
                     push,
-                    1 - free if i < 2 else np.zeros_like(t),
+                    hold if i < 2 else np.zeros_like(t),
                     gesture,
                 )
             )
@@ -240,114 +322,6 @@ class Tracks:
 
 
 TRACKS = Tracks()
-
-
-@dataclass
-class PaintedPose:
-    image: Image.Image
-    features: dict
-    boundary: np.ndarray
-    rigid: np.ndarray | None
-    body: Image.Image
-    wood: Image.Image | None
-
-
-def painted_pose(image, features, frame):
-    """Measure homologous points in the actual paint, including the skate boots."""
-    width, height = image.size
-    al = np.asarray(image.getchannel(3))
-    l, top, r, bottom = image.getchannel(3).getbbox()
-    h = bottom - top
-    axis = np.arange(height)
-    solid = np.flatnonzero(al.sum(axis=1) > 30)
-    lim = []
-    for y in solid:
-        weights = np.cumsum(al[y], dtype=float)
-        lim.append(
-            np.interp(
-                [0.007 * weights[-1], 0.993 * weights[-1]], weights, np.arange(width)
-            )
-        )
-    limits = np.array(lim)
-    left, right = [np.interp(axis, solid, c) for c in limits.T]
-    following = {}
-    for name, coords in features.items():
-        following[name] = np.asarray(coords, dtype=float)
-    head = following["head"]
-    pom = following["pom"]
-    bill = following.get("beak")
-    if bill is None:
-        bill = np.array((head[0], head[1] + h * 0.053))
-    # Padded side points and stable cross-sections register the envelope;
-    # inner geometry is determined by the real anatomical and prop landmarks.
-    yvalues = np.array(
-        [
-            top + 2,
-            pom[1],
-            (pom[1] + head[1]) * 0.5,
-            head[1],
-            bill[1],
-            top + 0.58 * h,
-            top + 0.73 * h,
-            top + 0.86 * h,
-            bottom - 2,
-        ]
-    )
-    bounds = []
-    for y in yvalues:
-        a = np.interp(y, axis, left)
-        b = np.interp(y, axis, right)
-        bounds.extend(((a, y), (b, y)))
-    rgba = np.asarray(image)
-    xx, yy = np.meshgrid(np.arange(width), np.arange(height))
-    rr, gg, bb = [rgba[:, :, i].astype(float) for i in range(3)]
-    shoe = (
-        (al > 145)
-        & (yy > top + h * 0.72)
-        & (rr > 82)
-        & (gg > 72)
-        & (bb > 78)
-        & (np.abs(rr - bb) < 66)
-    )
-    if frame is not None:
-        shoe &= np.asarray(frame) < 75
-    shoe = ndimage.binary_opening(shoe)
-    cc, count = ndimage.label(shoe)
-    candidates = []
-    for k in range(1, count + 1):
-        ys, xs = np.nonzero(cc == k)
-        if len(xs) >= 12:
-            candidates.append((len(xs), np.array((xs.mean(), ys.mean()))))
-    feet = []
-    for _, q in sorted(candidates, key=lambda item: -item[0]):
-        if all(np.linalg.norm(q - pt) > h * 0.105 for pt in feet):
-            feet.append(q)
-        if len(feet) == 2:
-            break
-    if len(feet) == 2:
-        following["boot_left"], following["boot_right"] = sorted(
-            feet, key=lambda v: v[0]
-        )
-    rigid = None
-    body = image
-    wood = None
-    if frame is not None:
-        rigid = (
-            np.asarray(frame.filter(ImageFilter.MaxFilter(15)), dtype=np.float32) / 255
-        )
-
-        def masked(coverage):
-            rgba = np.asarray(image, dtype=np.uint16)
-            pixels = np.uint8(
-                (rgba * np.asarray(coverage, dtype=np.uint16)[..., None] + 127) // 255
-            )
-            return Image.frombytes("RGBa", image.size, pixels.tobytes())
-
-        # Remove the anti-aliased edge from the character layer as well. A
-        # one-pixel wooden outline would otherwise follow a moving skate.
-        body = masked(ImageOps.invert(frame.filter(ImageFilter.MaxFilter(5))))
-        wood = masked(frame)
-    return PaintedPose(image, following, np.asarray(bounds), rigid, body, wood)
 
 
 def mesh_points(size, step):
@@ -384,386 +358,277 @@ def pillow_mesh(x, y, qx, qy):
     return list(zip(box, quad))
 
 
-def face_slant(features):
-    if "eye_left" in features:
-        dx, dy = features["eye_right"] - features["eye_left"]
-        return np.clip(atan2(dy, dx), -0.40, 0.40)
-    dx, dy = features["head_axis"] - features["pom"]
-    return np.clip(-0.45 * atan2(dx, dy), -0.33, 0.33)
-
-
-def rigid_face(dest, center, actual, angle):
-    c, s = cos(angle), sin(angle)
-    return (dest - center) @ np.array(((c, s), (-s, c))) + actual
-
-
-def wood_affine(first, second, t, use_first):
-    # The skating aid is a real rigid object. Move the selected drawing in one
-    # affine plane, anchored at both grips and both skid ends. A piecewise
-    # character deformation would kink the bars or draw a second runner.
-    tags = ("grip_left", "grip_right", "runner_right", "runner_left")
-    a = np.stack([first.features[k] for k in tags])
-    b = np.stack([second.features[k] for k in tags])
-    source = a if use_first else b
-    dest = (1 - t) * a + t * b
-    weights = np.array((1.4, 1.4, 1.0, 1.0))
-    cs = np.average(source, weights=weights, axis=0)
-    cd = np.average(dest, weights=weights, axis=0)
-    damping = 7 * np.eye(2)
-    design = np.vstack(((dest - cd) * weights[:, None], damping))
-    goal = np.vstack(((source - cs) * weights[:, None], damping))
-    linear = np.linalg.lstsq(design, goal, rcond=None)[0]
-    u, k, v = np.linalg.svd(linear)
-    linear = (u * np.clip(k, 0.67, 1.48)) @ v
-    offset = cs - cd @ linear
-    return linear, offset
-
-
-def crisp_mix(a, b, weight):
-    # Colour can blend on a matching surface. A scarf edge, a pupil or a wooden
-    # rail must remain one opaque line even between two separately drawn poses.
-    aa = np.asarray(a, dtype=np.float32)
-    bb = np.asarray(b, dtype=np.float32)
-    diff = np.max(np.abs(aa - bb), axis=2)
-    agree = np.clip((66 - diff) / 48, 0, 1)
-    chosen = 0.0 if weight < 0.5 else 1.0
-    blend = (chosen * (1 - agree) + weight * agree)[..., None]
-    colors = np.uint8(np.clip(aa + (bb - aa) * blend, 0, 255))
-    return Image.frombytes("RGBa", a.size, colors.tobytes())
+ART_VIEWS = (
+    (0, "front"),
+    (22.5, "front_eighth"),
+    (37, "quarter"),
+    (58, "source"),
+    (67.5, "near_profile"),
+    (90, "right"),
+    (112.5, "back_profile"),
+    (138, "rear_quarter"),
+    (157.5, "back_eighth"),
+    (180, "back"),
+)
+ANGULAR_SAMPLES = 900
 
 
 class PoseBank:
+    """Transport each painted detail continuously between neighboring camera views."""
+
     def __init__(self, manifest, who):
         self.who = who
-        self.records = manifest[CAST[who]]
-        records = self.records
+        records = manifest[CAST[who]]
         self.hold_hand = np.subtract(
             records["source"]["hand"], records["source"]["pivot"]
         )
-        self.poses = {}
-        art = {}
-        landmarks = {}
-        walker = {}
+        self.walker = None
+        self.face_turns = {}
+        bodies = None
+        if who == 3:
+            self.walker = Walker(Image.open(ASSETS / records["source"]["file"]))
+            bodies = Image.open(ASSETS / "child-body.webp").convert("RGBA")
+            # The child's far eye turns behind its bill at these two angles.
+            # Follow the individually registered cheek and bill silhouettes.
+            with np.load(ASSETS / "child-face-turns.npz") as turns:
+                for slot, xy, paint in zip(
+                    turns["slots"], turns["xy"], turns["patches"]
+                ):
+                    h, w = paint.shape[:2]
+                    self.face_turns[int(slot)] = (
+                        tuple(map(int, xy)),
+                        Image.frombytes("RGBa", (w, h), paint.tobytes()),
+                    )
+        originals = {}
         for name, record in records.items():
             if not isinstance(record, dict) or "file" not in record:
                 continue
-            im = Image.open(ASSETS / record["file"]).convert("RGBA")
-            frame = (
-                Image.open(ASSETS / record["frame_mask"]).convert("L")
-                if "frame_mask" in record
-                else None
+            originals[name] = Image.open(ASSETS / record["file"]).convert("RGBA")
+        # Use the very same contact-pivot canvas for the two mirror images.
+        # The soloist's three-quarter lean has its weight above the outside
+        # edge. Its travel pivots are registered to that side in the manifest.
+        horizontal = (
+            max(
+                ceil(max(records[k]["pivot"][0], im.width - records[k]["pivot"][0]))
+                for k, im in originals.items()
             )
-            ax, ay = record["pivot"]
-            flip_base = record.get("look") == "left"
-            for direction in (-1, 1):
-                flip = (direction < 0) != flip_base
-                if name in ("front", "back"):
-                    flip = False
-                art[name, direction] = (
-                    ImageOps.mirror(im) if flip else im,
-                    im.width - ax if flip else ax,
-                    ay,
-                )
-
-                def point(v):
-                    x, y = v
-                    return (im.width - x if flip else x, y)
-
-                marker = landmarks[name, direction] = {}
-                for feature in ("pom", "head", "head_axis", "beak"):
-                    pt = record.get(feature)
-                    if pt is not None:
-                        marker[feature] = point(pt)
-                eyes = sorted(
-                    (point(pt) for pt in record.get("eyes", [])), key=lambda v: v[0]
-                )
-                if len(eyes) == 2:
-                    marker["eye_left"], marker["eye_right"] = eyes
-                for tag, pt in record.get("hands", {}).items():
-                    side = {"left": "right", "right": "left"}[tag] if flip else tag
-                    marker["flipper_" + side] = point(pt)
-                if frame is not None:
-                    walker[name, direction] = ImageOps.mirror(frame) if flip else frame
-                    grips = sorted(
-                        (point(pt) for pt in record["frame_grips"]), key=lambda v: v[0]
-                    )
-                    feet = sorted(
-                        (point(pt) for pt in record["frame_feet"]), key=lambda v: v[0]
-                    )
-                    marker["grip_left"], marker["grip_right"] = grips[0], grips[-1]
-                    marker["runner_left"], marker["runner_right"] = feet[0], feet[-1]
-                    if len(feet) > 2:
-                        marker["runner_middle"] = feet[1]
-        self.pivot = np.array(
-            (
-                ceil(max(ax for im, ax, ay in art.values())) + 4,
-                ceil(max(ay for im, ax, ay in art.values())) + 4,
-            )
+            + 4
         )
+        vertical = ceil(max(records[k]["pivot"][1] for k in originals)) + 4
+        self.pivot = np.array((horizontal, vertical))
         self.size = (
-            int(
-                self.pivot[0]
-                + ceil(max(im.width - ax for im, ax, ay in art.values()))
-                + 4
-            ),
-            int(
-                self.pivot[1]
-                + ceil(max(im.height - ay for im, ax, ay in art.values()))
-                + 4
-            ),
+            2 * horizontal,
+            vertical
+            + max(
+                ceil(im.height - records[k]["pivot"][1]) for k, im in originals.items()
+            )
+            + 4,
         )
-        positive = [
-            (0, "front"),
-            (22.5, "front_eighth"),
-            (37, "quarter"),
-            (58, "source"),
-            (67.5, "near_profile"),
-            (79, "push"),
-            (90, "right"),
-            (112.5, "back_profile"),
-            (138, "rear_quarter"),
-            (157.5, "back_eighth"),
-            (180, "back"),
-        ]
-        lookup = [(-a, n) for a, n in positive[:0:-1]] + positive
-        nodes = []
-        for degree, name in lookup:
-            direction = 1 if degree >= 0 else -1
-            key = (name, 1 if name in ("front", "back") else direction)
-            if key not in art:
-                continue
-            if key not in self.poses:
-                im, ax, ay = art[key]
+        self.poses = {}
+        self.grips = {}
+        names = [n for _, n in ART_VIEWS]
+        for name in names:
+            rec = records[name]
+            source = originals[name]
+            if bodies is not None:
+                i = names.index(name)
+                x, y = (i % 5) * 207, (i // 5) * 193
+                source = bodies.crop((x, y, x + source.width, y + source.height))
+            for side in (-1, 1):
+                mirrored = (side < 0) != (rec.get("look") == "left")
+                if name in ("front", "back"):
+                    mirrored = False
+                px, py = rec["pivot"]
+                if mirrored:
+                    px = source.width - px
+                dx, dy = round(horizontal - px), round(vertical - py)
                 plane = Image.new("RGBA", self.size)
-                dx, dy = round(self.pivot[0] - ax), round(self.pivot[1] - ay)
-                plane.paste(im, (dx, dy))
-                field = None
-                if key in walker:
-                    field = Image.new("L", self.size)
-                    field.paste(walker[key], (dx, dy))
-                anchors = {
-                    tag: (x + dx, y + dy) for tag, (x, y) in landmarks[key].items()
-                }
-                self.poses[key] = painted_pose(plane.convert("RGBa"), anchors, field)
-            nodes.append((degree, key))
-        self.nodes = nodes
-        self.degrees = np.array([a for a, k in nodes])
-        self.xy_mesh = mesh_points(self.size, 5)
-        self.pairs = {}
-        self.grids = {}
-        self.last_angle = None
-        self.last_paint = None
-
-    def cage(self, left, right):
-        key = left, right
-        if key in self.pairs:
-            return self.pairs[key]
-        first = self.poses[left]
-        second = self.poses[right]
-        w, h = self.size
-        sa = []
-        sb = []
-
-        def add(a, b):
-            a = np.array(a, dtype=float)
-            b = np.array(b, dtype=float)
-            middle = (a + b) * 0.5
-            if any(
-                np.linalg.norm((k + j) * 0.5 - middle) < 3.2 for k, j in zip(sa, sb)
-            ):
-                return
-            sa.append(a)
-            sb.append(b)
-
-        for pt in ((-6, -6), (w + 6, -6), (w + 6, h + 6), (-6, h + 6)):
-            add(pt, pt)
-        for tag in (
-            "pom",
-            "beak",
-            "eye_left",
-            "eye_right",
-            "head",
-            "grip_left",
-            "grip_right",
-            "runner_left",
-            "runner_right",
-            "runner_middle",
-            "flipper_left",
-            "flipper_right",
-            "boot_left",
-            "boot_right",
-            "head_axis",
-        ):
-            if tag in first.features and tag in second.features:
-                add(first.features[tag], second.features[tag])
-        for a, b in zip(first.boundary, second.boundary):
-            add(a, b)
-        self.pairs[key] = (np.array(sa), np.array(sb))
-        return self.pairs[key]
-
-    def geometry(self, left, right, t):
-        xx, yy = self.xy_mesh
-        a, b = self.cage(left, right)
-        middle = a * (1 - t) + b * t
-        tri = Delaunay(middle)
-        dest = np.column_stack((xx.ravel(), yy.ravel()))
-        which = tri.find_simplex(dest)
-        mat = tri.transform[which]
-        uv = np.einsum("nij,nj->ni", mat[:, :2], dest - mat[:, 2])
-        bary = np.column_stack((uv, 1 - uv.sum(axis=1)))
-        vertices = tri.simplices[which]
-        qa = np.einsum("ni,nij->nj", bary, a[vertices])
-        qb = np.einsum("ni,nij->nj", bary, b[vertices])
-        pa = self.poses[left]
-        pb = self.poses[right]
-        fa = pa.features
-        fb = pb.features
-        head = fa["head"] * (1 - t) + fb["head"] * t
-        angle_a = face_slant(fa)
-        angle_b = face_slant(fb)
-        middle_angle = angle_a * (1 - t) + angle_b * t
-        height = self.pivot[1] - 4
-        delta = dest - head
-        distance = np.hypot(
-            delta[:, 0] / (height * 0.22), delta[:, 1] / (height * 0.16)
-        )
-        face = 1 - ease((distance - 0.52) / 0.70)
-        rigid_a = rigid_face(dest, head, fa["head"], angle_a - middle_angle)
-        rigid_b = rigid_face(dest, head, fb["head"], angle_b - middle_angle)
-        qa += (rigid_a - qa) * face[:, None]
-        qb += (rigid_b - qb) * face[:, None]
-        shape = (*xx.shape, 2)
-        result = [
-            qa.reshape(shape).astype("float32"),
-            qb.reshape(shape).astype("float32"),
+                plane.paste(ImageOps.mirror(source) if mirrored else source, (dx, dy))
+                self.poses[name, side] = plane.convert("RGBa")
+                if bodies is not None:
+                    grips = [
+                        (source.width - x if mirrored else x, y)
+                        for x, y in rec["frame_grips"]
+                    ]
+                    self.grips[name, side] = np.array(
+                        sorted(grips), dtype=np.float32
+                    ) + (dx, dy)
+        self.nodes = [
+            (degree, (name, -1 if degree < 0 else 1))
+            for degree, name in [(-a, n) for a, n in ART_VIEWS[:0:-1]] + list(ART_VIEWS)
         ]
-        return result
-
-    def grid_key(self, left, right, tick):
-        lookup = left, right, tick
-        if lookup not in self.grids:
-            self.grids[lookup] = self.geometry(left, right, tick / 10)
-        return self.grids[lookup]
-
-    def supported_turn(self, first, second, t):
-        # The child and his wooden aid stay in one photographic layer. The
-        # hands consequently obscure the same rails from every camera angle.
-        # The cage is rigid along the whole frame, articulated above the wrists.
-        use_first = t < 0.5
-        pose = first if use_first else second
-        linear, offset = wood_affine(first, second, t, use_first)
-        xx, yy = self.xy_mesh
-        dest = np.column_stack((xx.ravel(), yy.ravel()))
-        base = dest @ linear + offset
-        h1, h2 = first.features["head"], second.features["head"]
-        head = h1 * (1 - t) + h2 * t
-        angle1 = face_slant(first.features)
-        angle2 = face_slant(second.features)
-        current = angle1 * (1 - t) + angle2 * t
-        upper = rigid_face(
-            dest, head, pose.features["head"], face_slant(pose.features) - current
+        with np.load(ASSETS / f"turn-{CAST[who]}.npz") as artwork:
+            self.degrees = artwork["angles"]
+            self.fields = np.cumsum(artwork["fields"], axis=2, dtype=np.int16)
+            mx, my = mesh_points(self.size, int(artwork["spacing"]))
+        if (
+            not np.allclose(self.degrees, [a for a, _ in self.nodes])
+            or tuple(self.fields.shape[3:5]) != mx.shape
+        ):
+            raise ValueError(
+                "The turn register and the painted skater have different coordinates"
+            )
+        self.mx, self.my = mx, my
+        self.positions = np.stack((mx, my), axis=-1).astype(np.float32)
+        self.screen_y, self.screen_x = np.mgrid[: self.size[1], : self.size[0]].astype(
+            np.float32
         )
-        topgrip = min(
-            first.features["grip_left"][1] * (1 - t)
-            + second.features["grip_left"][1] * t,
-            first.features["grip_right"][1] * (1 - t)
-            + second.features["grip_right"][1] * t,
-        )
-        transition = ease((dest[:, 1] - head[1] - 2) / max(7.0, topgrip - head[1] - 6))
-        q = upper * (1 - transition[:, None]) + base * transition[:, None]
-        mesh = pillow_mesh(xx, yy, q[:, 0].reshape(xx.shape), q[:, 1].reshape(yy.shape))
-        return pose.image.transform(
+        self.last_wood = None
+        self.last_angle = None
+        self.last_image = None
+        self.angular_tiles = {}
+        self.mapped_tiles = None
+        self.mapped_masks = None
+        cache = os.environ.get("PENGUIN_RINK_CACHE")
+        if cache:
+            location = Path(cache)
+            path = location / f"{CAST[who]}.npy"
+            wood_path = location / "wood.npy"
+            if path.is_file() and (who != 3 or wood_path.is_file()):
+                self.mapped_tiles = np.load(path, mmap_mode="r")
+                if who == 3:
+                    self.mapped_masks = np.load(wood_path, mmap_mode="r")
+        if self.walker is not None:
+            self.walker.pivot_y = self.pivot[1]
+
+    def _transport(self, key, coordinates):
+        mesh = pillow_mesh(self.mx, self.my, coordinates[..., 0], coordinates[..., 1])
+        return self.poses[key].transform(
             self.size, Image.Transform.MESH, mesh, Image.Resampling.BICUBIC
         )
 
-    def image(self, yaw):
-        # Interpolate the inverse deformation fields, not already-displaced
-        # rasters. Even at slow speed this produces one sharply defined bill.
-        angle = (np.rad2deg(yaw) + 180) % 360 - 180
-        if self.last_angle is not None and abs(angle - self.last_angle) < 0.00016:
-            return self.last_paint
-        n = max(
-            0,
-            min(
-                len(self.nodes) - 2,
-                int(np.searchsorted(self.degrees, angle, side="right")) - 1,
-            ),
+    def _intermediate(self, actor_a, actor_b, fields, phase):
+        count = fields.shape[1] - 1
+        t = phase * count
+        i = min(int(t), count - 1)
+        fraction = t - i
+        where = (
+            self.positions
+            + (
+                fields[:, i].astype(np.float32) * (1 - fraction)
+                + fields[:, i + 1].astype(np.float32) * fraction
+            )
+            / 16
         )
-        a, k1 = self.nodes[n]
-        b, k2 = self.nodes[n + 1]
-        t = float(np.clip((angle - a) / (b - a), 0, 1))
-        if t < 0.0002:
-            return self.poses[k1].image
-        if t > 0.9998:
-            return self.poses[k2].image
-        if self.who == 3:
-            result = self.supported_turn(self.poses[k1], self.poses[k2], t)
-            self.last_angle = angle
-            self.last_paint = result
-            return result
-        phase = t * 10
-        tick = min(int(phase), 9)
-        fraction = phase - tick
-        g0 = self.grid_key(k1, k2, tick)
-        g1 = self.grid_key(k1, k2, tick + 1)
-        xx, yy = self.xy_mesh
+        a = np.asarray(self._transport(actor_a, where[0]), dtype=np.float32)
+        b = np.asarray(self._transport(actor_b, where[1]), dtype=np.float32)
+        # A turned-away cheek or a wing that overlaps the chest changes
+        # visibility progressively across the silhouette. Both eyes and the
+        # beak have already been registered to the same anatomical surface.
+        difference = np.max(np.abs(a - b), axis=2)
+        edge = np.clip((difference - 15) / 75, 0, 1)
+        h = self.pivot[1] - 4
+        x = (self.screen_x - self.pivot[0]) / h
+        y = (self.screen_y - h * 0.37) / h
+        stagger = np.clip(0.50 + 0.31 * x + 0.14 * y, 0.24, 0.79)
+        regional = np.clip((phase - stagger + 0.22) / 0.44, 0, 1)
+        regional = regional * regional * (3 - 2 * regional)
+        uniform = phase * phase * (3 - 2 * phase)
+        weight = uniform * (1 - edge) + regional * edge
+        mixed = a + (b - a) * weight[..., None]
+        # Interpolate the outline in distance space at disocclusions. A boot
+        # changes position on an opaque blade instead of leaving a faint
+        # second outsole on the ice.
+        al, bl = a[..., 3], b[..., 3]
+        conflicting = np.abs(al - bl) > 65
+        if np.any(conflicting):
 
-        def painted(key, index):
-            q = g0[index] + (g1[index] - g0[index]) * fraction
-            mesh = pillow_mesh(xx, yy, q[..., 0], q[..., 1])
-            art = self.poses[key].body
-            return art.transform(
-                self.size, Image.Transform.MESH, mesh, Image.Resampling.BICUBIC
+            def distance(alpha):
+                solid = alpha > 127
+                inside = ndimage.distance_transform_cdt(
+                    solid, metric="chessboard"
+                ).astype(np.float32)
+                outside = ndimage.distance_transform_cdt(
+                    ~solid, metric="chessboard"
+                ).astype(np.float32)
+                return inside - outside + (alpha / 255 - 0.5)
+
+            sig = (1 - weight) * distance(al) + weight * distance(bl)
+            matte = np.clip((sig + 0.7) / 1.4, 0, 1) * 255
+            opacity = mixed[..., 3]
+            override = np.clip(np.abs(al - bl) / 255, 0, 1) * (4 * phase * (1 - phase))
+            corrected = opacity + (matte - opacity) * override
+            mixed[..., :3] *= (corrected / np.maximum(1, opacity))[..., None]
+            mixed[..., 3] = corrected
+        return Image.frombytes(
+            "RGBa", self.size, np.uint8(np.clip(mixed + 0.5, 0, 255)).tobytes()
+        )
+
+    def angular_sample(self, slot):
+        """Draw a single high-resolution view at a fixed camera angle."""
+        slot %= ANGULAR_SAMPLES
+        angle = slot * (360 / ANGULAR_SAMPLES) - 180
+        i = int(
+            np.clip(
+                np.searchsorted(self.degrees, angle, side="right") - 1,
+                0,
+                len(self.nodes) - 2,
             )
-
-        if t <= 0.43:
-            result = painted(k1, 0)
-        elif t >= 0.57:
-            result = painted(k2, 1)
+        )
+        left, a = self.nodes[i]
+        right, b = self.nodes[i + 1]
+        t = (angle - left) / (right - left)
+        if t <= 1e-7:
+            image = self.poses[a]
+        elif t >= 1 - 1e-7:
+            image = self.poses[b]
         else:
-            one = painted(k1, 0)
-            two = painted(k2, 1)
-            weight = float(ease((t - 0.43) / 0.14))
-            result = crisp_mix(one, two, weight)
-            # Both paintings are registered through the eyes. At the turn's
-            # midpoint retain one set of pupils and one outline of the bill.
-            head = (
-                self.poses[k1].features["head"] * (1 - t)
-                + self.poses[k2].features["head"] * t
+            image = self._intermediate(a, b, self.fields[i], t)
+        wood = None
+        if self.walker is not None:
+            grips = self.grips[a] * (1 - t) + self.grips[b] * t
+            image, wood = self.walker.paint(self.size, np.deg2rad(angle), grips, image)
+            wood = wood.filter(ImageFilter.MaxFilter(5))
+            if slot in self.face_turns:
+                xy, face = self.face_turns[slot]
+                image.paste(face, xy)
+        return image, wood
+
+    def _sample(self, n):
+        n %= ANGULAR_SAMPLES
+        if self.mapped_tiles is not None:
+            image = Image.frombuffer(
+                "RGBa", self.size, self.mapped_tiles[n], "raw", "RGBa", 0, 1
             )
-            w, h = result.size
-            yyf, xxf = np.ogrid[:h, :w]
-            radius = np.hypot(
-                (xxf - head[0]) / (h * 0.18), (yyf - head[1]) / (h * 0.135)
+            wood = (
+                Image.frombuffer("L", self.size, self.mapped_masks[n], "raw", "L", 0, 1)
+                if self.mapped_masks is not None
+                else None
             )
-            face = Image.fromarray(np.uint8(255 * (1 - ease((radius - 0.59) / 0.40))))
-            result.paste(one if weight < 0.5 else two, (0, 0), face)
-        self.last_angle = angle
-        self.last_paint = result
-        return result
+            return image, wood
+        if n not in self.angular_tiles:
+            self.angular_tiles[n] = self.angular_sample(n)
+        return self.angular_tiles[n]
+
+    def image(self, yaw):
+        angle = (np.rad2deg(yaw) + 180) % 360
+        if angle == self.last_angle:
+            return self.last_image
+        phase = angle * ANGULAR_SAMPLES / 360
+        index = int(phase)
+        t = phase - index
+        a, wood_a = self._sample(index)
+        if t < 1e-7:
+            image = a
+            wood = wood_a
+        else:
+            b, wood_b = self._sample(index + 1)
+            # These two views are only 0.4 degrees apart. The fractional
+            # coefficient is evaluated on every delivered frame.
+            image = Image.blend(a, b, t)
+            wood = Image.blend(wood_a, wood_b, t) if wood_a is not None else None
+        self.last_wood = (
+            np.asarray(wood, dtype=np.float32) / 255 if wood is not None else None
+        )
+        self.last_angle, self.last_image = angle, image
+        return image
 
     def rigid_weight(self, yaw, x, y):
-        if self.who != 3:
+        if self.last_wood is None:
             return 0.0
-        angle = (np.rad2deg(yaw) + 180) % 360 - 180
-        n = max(
-            0, min(len(self.nodes) - 2, int(np.searchsorted(self.degrees, angle)) - 1)
+        return ndimage.map_coordinates(
+            self.last_wood, (y, x), order=1, mode="constant", cval=0, prefilter=False
         )
-        a, ka = self.nodes[n]
-        b, kb = self.nodes[n + 1]
-        weight = (angle - a) / (b - a)
-        result = np.zeros_like(x)
-        for k, frac in ((ka, 1 - weight), (kb, weight)):
-            if self.poses[k].rigid is not None and frac > 1e-5:
-                result += frac * ndimage.map_coordinates(
-                    self.poses[k].rigid,
-                    (y, x),
-                    order=1,
-                    mode="constant",
-                    cval=0,
-                    prefilter=False,
-                )
-        return np.clip(result * 1.35, 0, 1)
 
 
 @dataclass
@@ -799,17 +664,17 @@ def make_skater(bank, state):
     source = bank.image(angle)
     rad = 0.0 if who == 3 else tilt * pi / 180
     c, s = cos(rad), sin(rad)
+    hand_side = -1 if hold < 0 else 1
+    hold = abs(hold)
     if who < 2 and hold > 0.00001:
-        # Anchor both painted flipper tips to one point during the duet. Bank
-        # and breathing may differ while the tips remain in physical contact.
+        # Both flipper tips stay on one point, including the facing-mirror
+        # handhold after the partners have traded sides on the rink.
         hx, hy = bank.hold_hand
+        hx *= hand_side
         dx = scale * (hx * c - hy * s)
         dy = scale * (hx * s + hy * c)
-        grip_x = x + GRIP[who][0] * scale
-        hand_dy = GRIP[who][1] + (1.5 if who == 0 else -1.5)
-        grip_y = y + hand_dy * scale
-        x += hold * (grip_x - x - dx)
-        y += hold * (grip_y - y - dy)
+        x += hold * (GRIP[who][0] * hand_side * scale - dx)
+        y += hold * (GRIP[who][1] * scale - dy)
     squash = 1 - (0.014 if who == 3 else 0.025) * pushing * stroke * stroke
     if who == 3:
         squash = 1.0
@@ -855,7 +720,7 @@ def make_skater(bank, state):
         holding_frame = (v > 0.48) & (np.abs(u - 0.5) < 0.16)
         dx = np.where(holding_frame, 0, dx)
         dy = np.where(holding_frame, 0, dy)
-        # A nod from the shoulders while the feet rest is visible above the bar.
+        # The nod stays above the bar while the skates keep moving.
         face = np.exp(-(((u - (0.37 if syaw >= 0 else 0.63)) / 0.22) ** 2)) * np.clip(
             (0.51 - v) / 0.24, 0, 1
         )
@@ -960,13 +825,13 @@ class Layer:
     @staticmethod
     def make_spray():
         # A particle has a fixed birthplace, velocity and remaining life.
-        # The same particles enter and leave on either side of the minute.
+        # The same particles enter and leave on either side of the loop.
         rng = np.random.default_rng(372)
         result = []
         for who, table in enumerate(TRACKS.sampled):
             start = np.flatnonzero((table[:-1, 7] <= 0) & (table[1:, 7] > 0)) / RATE
             if who == 2:
-                start = np.r_[start, 25.5, 25.82, 26.37, 28.02, 29.67]
+                start = np.r_[start, 23.7, 26.4, 29.6, 32.4, 34.4]
             events = []
             for birth in start:
                 st = TRACKS.state(who, birth)
@@ -1026,8 +891,10 @@ class Layer:
     def tracks(self, frame, who, t):
         table = TRACKS.sampled[who]
         ages = np.linspace(2.32, 0.04, 16)
-        indices = np.rint(((t - ages) % PERIOD) * RATE).astype(int) % N
-        trail = table[indices]
+        samples = ((t - ages) % PERIOD) * RATE
+        indices = samples.astype(int)
+        fraction = (samples - indices)[:, None]
+        trail = table[indices] + fraction * (table[indices + 1] - table[indices])
         speed = max(trail[-1, 4], 1)
         normal = np.stack((-trail[:, 3], trail[:, 2]), axis=1) / np.maximum(
             trail[:, 4, None], 2.2

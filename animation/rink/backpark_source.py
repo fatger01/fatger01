@@ -9,7 +9,8 @@ import sys
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
-from backpark import ASSETS, SIZE
+from backpark import ASSETS, CHUNK, MAGIC, SIZE, packet_path
+from timing import SCENE_FPS, SCENE_SECONDS
 
 
 TAU = 2 * pi
@@ -18,6 +19,11 @@ HILL = (0.51135, 0.49274, 7.48, -0.95)
 PLATFORM = (0.5255, 0.492, -20.2, 0.8)
 STOP = 3.92
 DWELL = 6.0
+
+
+def rider_time(t):
+    phase = TAU * t / SCENE_SECONDS
+    return (7.5 + t + 0.53 * sin(phase) - 0.12 * sin(2 * phase)) % 30
 
 
 def original_modules():
@@ -249,14 +255,14 @@ class ActorStage:
         target.alpha_composite(im)
 
     def render(self, time):
-        t = time % 60
+        t = time % SCENE_SECONDS
         stage = Image.new("RGBA", SIZE)
         self.draw_carousel(stage, t)
         hill = Projection(stage, HILL)
-        phase = TAU * t / 60
-        # The two downhill circuits vary slightly in pace, retaining smooth
-        # speeds and foot placement at the end of the sixty-second master.
-        hill_clock = (7.5 + t + 0.68 * sin(phase) - 0.22 * sin(2 * phase)) % 30
+        phase = TAU * t / SCENE_SECONDS
+        # Two circuits close on the same route phase. The longer playback clock
+        # eases their pace, with a small variation in speed across the two laps.
+        hill_clock = rider_time(t)
         upper_clock = (7.5 + t + 1.18 * sin(phase)) % 30
         lower_clock = (7.5 + t - 0.91 * (1 - cos(phase))) % 30
         courier_clock = (7.5 + t + 0.52 * sin(phase)) % 30
@@ -289,11 +295,10 @@ def bake(directory, chunk, stage):
     """Write an optional random-access scratch cache. Each packet is one native frame."""
     import struct
     import zlib
-    from backpark import CHUNK, FPS, MAGIC
 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    final = directory / f"upper-{chunk:02d}.rgba"
+    final = packet_path(directory, chunk)
     temporary = final.with_suffix(f".rgba.part-{os.getpid()}")
     with temporary.open("wb") as writer:
         writer.write(MAGIC)
@@ -301,7 +306,7 @@ def bake(directory, chunk, stage):
         offsets = []
         for local_frame in range(CHUNK):
             offsets.append(writer.tell())
-            time = (chunk * CHUNK + local_frame) / FPS
+            time = (chunk * CHUNK + local_frame) / SCENE_FPS
             frame = stage.render(time)
             writer.write(zlib.compress(frame.tobytes(), 1))
         offsets.append(writer.tell())
@@ -318,11 +323,14 @@ if __name__ == "__main__":
         description="Optionally cache the articulated upper-park layer."
     )
     parser.add_argument("--cache", type=Path, default=cache_dir())
-    parser.add_argument("--chunks", type=int, nargs="+", default=list(range(12)))
+    chunk_count = SCENE_SECONDS * SCENE_FPS // CHUNK
+    parser.add_argument(
+        "--chunks", type=int, nargs="+", default=list(range(chunk_count))
+    )
     args = parser.parse_args()
     painter = ActorStage()
     for piece in args.chunks:
-        if not 0 <= piece < 12:
-            parser.error("chunk must be from 0 to 11")
+        if not 0 <= piece < chunk_count:
+            parser.error(f"chunk must be from 0 to {chunk_count - 1}")
         bake(args.cache, piece, painter)
         print(f"Upper park: cached seconds {5 * piece}–{5 * (piece + 1)}", flush=True)

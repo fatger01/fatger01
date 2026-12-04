@@ -1281,7 +1281,7 @@
     "quarter": {
       "file": "red--quarter.png",
       "pivot": [
-        30.12,
+        26.547869,
         156.32
       ],
       "look": "right",
@@ -1338,7 +1338,7 @@
     "right": {
       "file": "red--right.png",
       "pivot": [
-        79.34,
+        20.112536,
         159.32
       ],
       "look": "right",
@@ -1391,7 +1391,7 @@
     "rear_quarter": {
       "file": "red--rear_quarter.png",
       "pivot": [
-        60.04,
+        24.811681,
         158.32
       ],
       "look": "right",
@@ -1537,7 +1537,7 @@
     "front_eighth": {
       "file": "red--front_eighth.png",
       "pivot": [
-        60.01,
+        42.719651,
         157.32
       ],
       "look": "right",
@@ -1595,7 +1595,7 @@
     "near_profile": {
       "file": "red--near_profile.png",
       "pivot": [
-        73.24,
+        14.355616,
         157.32
       ],
       "look": "right",
@@ -1649,7 +1649,7 @@
     "back_eighth": {
       "file": "red--back_eighth.png",
       "pivot": [
-        63.82,
+        41.78094,
         157.32
       ],
       "look": "right",
@@ -1695,7 +1695,7 @@
     "back_profile": {
       "file": "red--back_profile.png",
       "pivot": [
-        62.33,
+        11.793314,
         157.32
       ],
       "look": "right",

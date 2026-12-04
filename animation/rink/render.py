@@ -10,11 +10,11 @@ import subprocess
 import tempfile
 
 from scene import Scene
-from world import DURATION, SIZE
+from timing import DURATION, FPS, TIMESCALE, scene_time
+from world import SIZE
 
 
 ROOT = Path(__file__).resolve().parent
-FPS = 60
 _scene = None
 
 
@@ -55,14 +55,14 @@ def segment(task):
         "-qp",
         "0",
         "-video_track_timescale",
-        "60000",
+        str(TIMESCALE),
         str(partial),
     ]
     film = renderer()
     with subprocess.Popen(command, stdin=subprocess.PIPE) as enc:
         try:
             for i in range(first, end):
-                enc.stdin.write(film.render(i / fps).tobytes())
+                enc.stdin.write(film.render(scene_time(i / fps)).tobytes())
         finally:
             enc.stdin.close()
         if enc.wait() != 0:
@@ -80,7 +80,7 @@ def source_key(fps, duration):
         sources += sorted(parent.glob("*.py")) + sorted((parent / "art").glob("*"))
     for path in sources:
         if path.is_file():
-            h.update(path.name.encode())
+            h.update(path.relative_to(parent).as_posix().encode())
             h.update(path.read_bytes())
     return h.hexdigest()[:16]
 
@@ -133,7 +133,7 @@ def encode_master(output, fps, jobs, duration, cache):
                 "-c",
                 "copy",
                 "-video_track_timescale",
-                "60000",
+                str(TIMESCALE),
                 "-movflags",
                 "+faststart",
                 str(temp),
@@ -146,7 +146,7 @@ def encode_master(output, fps, jobs, duration, cache):
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--output", type=Path, required=True)
-    cli.add_argument("--at", type=float, help="Write one still at this time in seconds")
+    cli.add_argument("--at", type=float, help="Write one still at this playback time")
     cli.add_argument("--fps", type=int, default=FPS)
     cli.add_argument("--duration", type=float, default=DURATION)
     cli.add_argument("--jobs", type=int, default=4)
@@ -154,7 +154,7 @@ def main():
     args = cli.parse_args()
     if args.at is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        renderer().render(args.at).save(args.output)
+        renderer().render(scene_time(args.at)).save(args.output)
         return
     if args.fps < 1 or not (0 < args.duration <= DURATION) or args.jobs < 1:
         cli.error(
