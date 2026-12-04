@@ -9,8 +9,8 @@ HERE = Path(__file__).resolve().parent
 DURATION = 30
 
 
-def encode(width, fps, threshold, video, palette_path, output_path):
-    height = round(width*1218/1292/2)*2
+def encode(width, fps, threshold, video, palette_path, output_path, *, canvas=(1292, 1218), duration=DURATION):
+    height = round(width*canvas[1]/canvas[0]/2)*2
     palette_file = Image.open(palette_path).convert("RGB")
     colors = list(palette_file.tobytes()[:255*3])
     colors.extend(colors[:3])
@@ -65,17 +65,17 @@ def encode(width, fps, threshold, video, palette_path, output_path):
                 previous[change] = index[change]
             frame_index += 1
             if frame_index % (10*fps) == 0:
-                print(f"Encoded {frame_index/fps:g}/{DURATION}s", flush=True)
+                print(f"Encoded {frame_index/fps:g}/{duration}s", flush=True)
         output.write(b";")
         if source.wait() != 0:
             raise RuntimeError("Failed to decode the MP4")
     with Image.open(output_path) as gif:
-        assert gif.n_frames == frame_index == DURATION*fps and gif.info["loop"] == 0
+        assert gif.n_frames == frame_index == duration*fps and gif.info["loop"] == 0
         delays = []
         for i in range(gif.n_frames):
             gif.seek(i)
             delays.append(gif.info["duration"])
-        assert sum(delays) == DURATION*1000
+        assert sum(delays) == duration*1000
     print(f"{(width, height)}, {frame_index} frames, {sum(delays)/1000:g}s, {output_path.stat().st_size:,} bytes")
 
 

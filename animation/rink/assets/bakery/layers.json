@@ -1,0 +1,78 @@
+{
+  "blink_buyer": [
+    850,
+    184
+  ],
+  "blink_helper": [
+    456,
+    182
+  ],
+  "blink_piper": [
+    371,
+    132
+  ],
+  "blink_sifter": [
+    188,
+    146
+  ],
+  "buyer": [
+    779,
+    158
+  ],
+  "buyer_arm": [
+    824,
+    200
+  ],
+  "clean": [
+    102,
+    28
+  ],
+  "counter_edge": [
+    116,
+    225
+  ],
+  "crumb_star": [
+    452,
+    263
+  ],
+  "display_cookie": [
+    893,
+    143
+  ],
+  "green_arm": [
+    156,
+    179
+  ],
+  "helper": [
+    450,
+    111
+  ],
+  "helper_far": [
+    430,
+    215
+  ],
+  "helper_near": [
+    491,
+    231
+  ],
+  "pipe_cone": [
+    339,
+    156
+  ],
+  "pipe_flipper": [
+    316,
+    173
+  ],
+  "piper": [
+    301,
+    35
+  ],
+  "sieve": [
+    230,
+    165
+  ],
+  "sifter": [
+    116,
+    87
+  ]
+}
